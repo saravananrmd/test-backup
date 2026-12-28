@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PayloadInfo version="6.0.29.0" md5="5ece300b8bcf57b703a211c58dc3beac"><BuildInfo>
+    <Property name="Created">2012-01-25 12:43:02.938000</Property>
+    <Property name="TargetName">AdobeAPE3.3-mul</Property>
+    <Property name="ProcessorFamily">All</Property>
+  </BuildInfo><InstallerProperties>
+    <Property name="payloadType">SQLite</Property>
+    <Property name="AdobeCode">{354D20E6-A25F-4728-9DA6-C9003D8F2928}</Property>
+    <Property name="ProductName">Adobe Player for Embedding 3.3</Property>
+    <Property name="ProductVersion">3.3</Property>
+  </InstallerProperties><Languages languageIndependent="1"/><Satisfies>
+    <ProductInfo>
+		<Family>CoreTech</Family>
+		<ProductName>Adobe Player for Embedding 3.3</ProductName>
+	<ProductVersion>3.3</ProductVersion>
+    </ProductInfo>
+  </Satisfies><AddRemoveInfo>
+    <DisplayVersion>
+      <Value lang="ar_AE">3.3</Value>
+      <Value lang="be_BY">3.3</Value>
+      <Value lang="bg_BG">3.3</Value>
+      <Value lang="ca_ES">3.3</Value>
+      <Value lang="cs_CZ">3.3</Value>
+      <Value lang="da_DK">3.3</Value>
+      <Value lang="de_DE">3.3</Value>
+      <Value lang="el_GR">3.3</Value>
+      <Value lang="en_GB">3.3</Value>
+      <Value lang="en_MX">3.3</Value>
+      <Value lang="en_US">3.3</Value>
+      <Value lang="en_XC">3.3</Value>
+      <Value lang="en_XM">3.3</Value>
+      <Value lang="es_ES">3.3</Value>
+      <Value lang="es_MX">3.3</Value>
+      <Value lang="es_QM">3.3</Value>
+      <Value lang="et_EE">3.3</Value>
+      <Value lang="fi_FI">3.3</Value>
+      <Value lang="fr_CA">3.3</Value>
+      <Value lang="fr_FR">3.3</Value>
+      <Value lang="fr_MX">3.3</Value>
+      <Value lang="fr_XM">3.3</Value>
+      <Value lang="he_IL">3.3</Value>
+      <Value lang="hi_IN">3.3</Value>
+      <Value lang="hr_HR">3.3</Value>
+      <Value lang="hu_HU">3.3</Value>
+      <Value lang="is_IS">3.3</Value>
+      <Value lang="it_IT">3.3</Value>
+      <Value lang="ja_JP">3.3</Value>
+      <Value lang="ko_KR">3.3</Value>
+      <Value lang="lt_LT">3.3</Value>
+      <Value lang="lv_LV">3.3</Value>
+      <Value lang="mk_MK">3.3</Value>
+      <Value lang="nb_NO">3.3</Value>
+      <Value lang="nl_NL">3.3</Value>
+      <Value lang="nn_NO">3.3</Value>
+      <Value lang="no_NO">3.3</Value>
+      <Value lang="pl_PL">3.3</Value>
+      <Value lang="pt_BR">3.3</Value>
+      <Value lang="ro_RO">3.3</Value>
+      <Value lang="ru_RU">3.3</Value>
+      <Value lang="sh_YU">3.3</Value>
+      <Value lang="sk_SK">3.3</Value>
+      <Value lang="sl_SI">3.3</Value>
+      <Value lang="sq_AL">3.3</Value>
+      <Value lang="sv_SE">3.3</Value>
+      <Value lang="th_TH">3.3</Value>
+      <Value lang="tr_TR">3.3</Value>
+      <Value lang="uk_UA">3.3</Value>
+      <Value lang="vi_VN">3.3</Value>
+      <Value lang="zh_CN">3.3</Value>
+      <Value lang="zh_TW">3.3</Value>
+      <Value lang="en_AE">3.3</Value>
+      <Value lang="en_IL">3.3</Value>
+      <Value lang="fr_MA">3.3</Value>
+    </DisplayVersion>
+    <DisplayName>
+      <Value lang="ar_AE">Adobe Player for Embedding 3.3</Value>
+      <Value lang="be_BY">Adobe Player for Embedding 3.3</Value>
+      <Value lang="bg_BG">Adobe Player for Embedding 3.3</Value>
+      <Value lang="ca_ES">Adobe Player for Embedding 3.3</Value>
+      <Value lang="cs_CZ">Adobe Player for Embedding 3.3</Value>
+      <Value lang="da_DK">Adobe Player for Embedding 3.3</Value>
+      <Value lang="de_DE">Adobe Player for Embedding 3.3</Value>
+      <Value lang="el_GR">Adobe Player for Embedding 3.3</Value>
+      <Value lang="en_GB">Adobe Player for Embedding 3.3</Value>
+      <Value lang="en_MX">Adobe Player for Embedding 3.3</Value>
+      <Value lang="en_US">Adobe Player for Embedding 3.3</Value>
+      <Value lang="en_XC">Adobe Player for Embedding 3.3</Value>
+      <Value lang="en_XM">Adobe Player for Embedding 3.3</Value>
+      <Value lang="es_ES">Adobe Player for Embedding 3.3</Value>
+      <Value lang="es_MX">Adobe Player for Embedding 3.3</Value>
+      <Value lang="es_QM">Adobe Player for Embedding 3.3</Value>
+      <Value lang="et_EE">Adobe Player for Embedding 3.3</Value>
+      <Value lang="fi_FI">Adobe Player for Embedding 3.3</Value>
+      <Value lang="fr_CA">Adobe Player for Embedding 3.3</Value>
+      <Value lang="fr_FR">Adobe Player for Embedding 3.3</Value>
+      <Value lang="fr_MX">Adobe Player for Embedding 3.3</Value>
+      <Value lang="fr_XM">Adobe Player for Embedding 3.3</Value>
+      <Value lang="he_IL">Adobe Player for Embedding 3.3</Value>
+      <Value lang="hi_IN">Adobe Player for Embedding 3.3</Value>
+      <Value lang="hr_HR">Adobe Player for Embedding 3.3</Value>
+      <Value lang="hu_HU">Adobe Player for Embedding 3.3</Value>
+      <Value lang="is_IS">Adobe Player for Embedding 3.3</Value>
+      <Value lang="it_IT">Adobe Player for Embedding 3.3</Value>
+      <Value lang="ja_JP">Adobe Player for Embedding 3.3</Value>
+      <Value lang="ko_KR">Adobe Player for Embedding 3.3</Value>
+      <Value lang="lt_LT">Adobe Player for Embedding 3.3</Value>
+      <Value lang="lv_LV">Adobe Player for Embedding 3.3</Value>
+      <Value lang="mk_MK">Adobe Player for Embedding 3.3</Value>
+      <Value lang="nb_NO">Adobe Player for Embedding 3.3</Value>
+      <Value lang="nl_NL">Adobe Player for Embedding 3.3</Value>
+      <Value lang="nn_NO">Adobe Player for Embedding 3.3</Value>
+      <Value lang="no_NO">Adobe Player for Embedding 3.3</Value>
+      <Value lang="pl_PL">Adobe Player for Embedding 3.3</Value>
+      <Value lang="pt_BR">Adobe Player for Embedding 3.3</Value>
+      <Value lang="ro_RO">Adobe Player for Embedding 3.3</Value>
+      <Value lang="ru_RU">Adobe Player for Embedding 3.3</Value>
+      <Value lang="sh_YU">Adobe Player for Embedding 3.3</Value>
+      <Value lang="sk_SK">Adobe Player for Embedding 3.3</Value>
+      <Value lang="sl_SI">Adobe Player for Embedding 3.3</Value>
+      <Value lang="sq_AL">Adobe Player for Embedding 3.3</Value>
+      <Value lang="sv_SE">Adobe Player for Embedding 3.3</Value>
+      <Value lang="th_TH">Adobe Player for Embedding 3.3</Value>
+      <Value lang="tr_TR">Adobe Player for Embedding 3.3</Value>
+      <Value lang="uk_UA">Adobe Player for Embedding 3.3</Value>
+      <Value lang="vi_VN">Adobe Player for Embedding 3.3</Value>
+      <Value lang="zh_CN">Adobe Player for Embedding 3.3</Value>
+      <Value lang="zh_TW">Adobe Player for Embedding 3.3</Value>
+      <Value lang="en_AE">Adobe Player for Embedding 3.3</Value>
+      <Value lang="en_IL">Adobe Player for Embedding 3.3</Value>
+      <Value lang="fr_MA">Adobe Player for Embedding 3.3</Value>
+    </DisplayName>
+  </AddRemoveInfo></PayloadInfo>
