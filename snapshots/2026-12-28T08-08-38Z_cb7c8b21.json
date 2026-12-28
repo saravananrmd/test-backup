@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "snapshot_id": "2026-12-28T08-08-38Z_cb7c8b21",
+  "created_at": "2026-12-28T08:08:38Z",
+  "parent_snapshot_id": "2026-12-28T06-02-51Z_d7ed2692",
+  "sources": {
+    "sara": "C:\\SARA BILL\\tms-billing-system1-main\\system_sales_page"
+  },
+  "total_files": 6,
+  "total_bytes": 110950,
+  "files": [
+    {
+      "path": "sara/billing.css",
+      "size": 10911,
+      "mtime_ns": 1785573193237703400,
+      "sha256": "86b9c4a86e44935a36b5ba2b9b01bae636b2ef92b913cd8d4e002c8fbbb294c8"
+    },
+    {
+      "path": "sara/billing.html",
+      "size": 21647,
+      "mtime_ns": 1785573127083276700,
+      "sha256": "d5737b0253897f1dfc96b7698c76e0ef9fb7a638846a3c9a584f6187f439267b"
+    },
+    {
+      "path": "sara/billing.js",
+      "size": 48999,
+      "mtime_ns": 1785563088021134000,
+      "sha256": "61c66a06c1a4c8be359af3f76e3cfe3f7854ff025c46e3efa948ad3f3856b578"
+    },
+    {
+      "path": "sara/index.html",
+      "size": 12182,
+      "mtime_ns": 1785573142610853100,
+      "sha256": "948eb521497fd8634b3fe7e2607bf1d432b4efdf0b70788d44bc724b4896e69f"
+    },
+    {
+      "path": "sara/script.js",
+      "size": 2843,
+      "mtime_ns": 1774590676000000000,
+      "sha256": "2e05abafafb8929259b55acfd77ebdf0fb682319b25127612b1317fbfa4070c3"
+    },
+    {
+      "path": "sara/style.css",
+      "size": 14368,
+      "mtime_ns": 1785573165805498400,
+      "sha256": "9631f3553b01bfd658ae65204d1988cc4da32fa4e637f05bb6afcc9e88687f9d"
+    }
+  ]
+}
