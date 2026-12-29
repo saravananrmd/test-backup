@@ -1,0 +1,35 @@
+2026-12-28 09:59:19,851 | INFO    | backup_system.engine | [local_backup] DRY-RUN snapshot 2026-12-28T04-28-56Z_cd1b17e7: +659 new, ~0 modified, =0 unchanged, -0 deleted, 645 objects uploaded (3605313676 bytes), 14 deduplicated, 0 errors (23.64s)
+2026-12-28 10:00:02,142 | INFO    | backup_system.engine | [local_backup] Saved snapshot 2026-12-28T04-29-29Z_c1be07ad: +659 new, ~0 modified, =0 unchanged, -0 deleted, 645 objects uploaded (3605313676 bytes), 14 deduplicated, 0 errors (33.28s)
+2026-12-28 10:30:05,256 | ERROR   | backup_system.web | Unhandled GET error on /api/overview
+Traceback (most recent call last):
+  File "C:\Users\Administrator\Desktop\automated backup system\src\backup_system\web.py", line 756, in do_GET
+    self._send_json(state.build_overview())
+  File "C:\Users\Administrator\Desktop\automated backup system\src\backup_system\web.py", line 698, in _send_json
+    self.wfile.write(body)
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python311\Lib\socketserver.py", line 834, in write
+    self._sock.sendall(b)
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine
+2026-12-28 11:19:54,888 | WARNING | backup_system.engine | [local_backup] Failed to store 'sara/7. PHOTOSHOP 7/data1.cab' (objects/80/8009cf5113ac95250a5eb0569fb9c0802daf232ec6fb4ee93ec458fd9044cad6): File 'C:\SARA BILL\7. PHOTOSHOP 7\data1.cab' is 164663877 bytes, exceeding GitHub's ~95 MB single-file API limit.
+2026-12-28 11:20:55,789 | WARNING | backup_system.engine | [local_backup] Failed to store 'sara/ARDINOUNO/arduino-cli.exe' (objects/dc/dcdb8823469d2590fbc9690d704efeebb458077ee249dbaae10556140be1f4c2): GitHub API HTTP 502: Server Error
+2026-12-28 11:24:04,395 | WARNING | backup_system.engine | [local_backup] Failed to store 'sara/_Getintopc.com_Adobe_Photoshop_CS6.rar' (objects/3f/3f8e42588d45a7a6caa03661ac68dfbbf29e6720c0241c216ea96c7e57746084): File 'C:\SARA BILL\_Getintopc.com_Adobe_Photoshop_CS6.rar' is 1418507260 bytes, exceeding GitHub's ~95 MB single-file API limit.
+2026-12-28 11:28:41,518 | WARNING | backup_system.engine | [local_backup] Failed to store 'sara/payloads/AdobeBridge5-mul-x64/Assets1_1.zip' (objects/e7/e72e05609d6a37bb5dfa710fe87f8da0a74347034dd61c9640d799090ae42e25): File 'C:\SARA BILL\payloads\AdobeBridge5-mul-x64\Assets1_1.zip' is 126414840 bytes, exceeding GitHub's ~95 MB single-file API limit.
+2026-12-28 11:31:18,489 | INFO    | backup_system.engine | [backup_2] DRY-RUN snapshot 2026-12-28T06-01-18Z_7d4d3fac: +6 new, ~0 modified, =0 unchanged, -659 deleted, 0 objects uploaded (0 bytes), 6 deduplicated, 0 errors (0.03s)
+2026-12-28 11:31:58,489 | INFO    | backup_system.engine | [backup_2] Saved snapshot 2026-12-28T06-01-58Z_5a2c26b5: +6 new, ~0 modified, =0 unchanged, -659 deleted, 0 objects uploaded (0 bytes), 6 deduplicated, 0 errors (0.02s)
+2026-12-28 11:32:43,313 | INFO    | backup_system.engine | [backup_2] DRY-RUN snapshot 2026-12-28T06-02-43Z_e7ce7159: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (0.02s)
+2026-12-28 11:33:18,172 | INFO    | backup_system.engine | [local_backup] Saved snapshot 2026-12-28T06-02-51Z_d7ed2692: +6 new, ~0 modified, =0 unchanged, -0 deleted, 6 objects uploaded (110950 bytes), 0 deduplicated, 0 errors (28.89s)
+2026-12-28 11:33:18,205 | INFO    | backup_system.engine | [backup_2] Saved snapshot 2026-12-28T06-03-18Z_0b3b707f: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (0.03s)
+2026-12-28 13:38:42,294 | INFO    | backup_system.engine | [local_backup] Saved snapshot 2026-12-28T08-08-38Z_cb7c8b21: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (9.58s)
+2026-12-28 13:38:42,328 | INFO    | backup_system.engine | [backup_2] Saved snapshot 2026-12-28T08-08-42Z_80adfeeb: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (0.03s)
+2026-12-28 13:48:05,123 | INFO    | backup_system.engine | [local_backup] Saved snapshot 2026-12-28T08-18-00Z_b8f6ff87: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (8.86s)
+2026-12-28 13:48:05,152 | INFO    | backup_system.engine | [backup_2] Saved snapshot 2026-12-28T08-18-05Z_fee3f8d5: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (0.03s)
+2026-12-29 10:00:11,577 | INFO    | backup_system.engine | [local_backup] Saved snapshot 2026-12-29T04-30-07Z_1b6775b2: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (10.08s)
+2026-12-29 10:00:11,609 | INFO    | backup_system.engine | [backup_2] Saved snapshot 2026-12-29T04-30-11Z_4d2b99a3: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (0.02s)
+2026-12-29 10:06:23,258 | INFO    | backup_system.engine | [local_backup] Saved snapshot 2026-12-29T04-36-19Z_588b1774: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (8.27s)
+2026-12-29 10:06:23,287 | INFO    | backup_system.engine | [backup_2] Saved snapshot 2026-12-29T04-36-23Z_4cdbc95b: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (0.03s)
+2026-12-29 10:23:53,193 | INFO    | backup_system.engine | [local_backup] DRY-RUN snapshot 2026-12-29T04-53-53Z_531db86f: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (5.12s)
+2026-12-29 10:23:53,214 | INFO    | backup_system.engine | [backup_2] DRY-RUN snapshot 2026-12-29T04-53-53Z_e13734a3: +0 new, ~0 modified, =6 unchanged, -0 deleted, 0 objects uploaded (0 bytes), 0 deduplicated, 0 errors (0.00s)
+2026-12-29 10:25:50,220 | WARNING | backup_system.engine | [local_backup] Failed to store 'sara/credentials/github_token_local_backup.txt' (objects/07/0717ece5b8b38ffe028c2d358e6af461ba0c8f7fae34709172738751fcb9a68c): GitHub API HTTP 409: Repository rule violations found
+
+Secret detected in content
+
+
