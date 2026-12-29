@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from backup_system.backends.local import LocalBackend
+from backup_system.config import SourceConfig
+from backup_system.engine import (
+    list_snapshots,
+    object_key,
+    restore_snapshot,
+    run_backup,
+    should_exclude,
+    verify_snapshot,
+)
+
+
+class EngineTests(unittest.TestCase):
+    def test_exclude_patterns(self) -> None:
+        patterns = ("*.tmp", "node_modules", "__pycache__/", "cache/**")
+        self.assertTrue(should_exclude("notes/temp.TMP", patterns))
+        self.assertTrue(should_exclude("app/node_modules/pkg/index.js", patterns))
+        self.assertTrue(should_exclude("pkg/__pycache__/mod.pyc", patterns))
+        self.assertTrue(should_exclude("cache/a/b/c.bin", patterns))
+        self.assertFalse(should_exclude("notes/report.pdf", patterns))
+
+    def test_incremental_backup_dedup_restore_and_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "sub").mkdir()
+            (src / "a.txt").write_text("alpha", encoding="utf-8")
+            (src / "dup.txt").write_text("alpha", encoding="utf-8")  # same content as a.txt
+            (src / "sub" / "b.txt").write_text("beta", encoding="utf-8")
+            (src / "ignore.tmp").write_text("temp", encoding="utf-8")
+
+            backend = LocalBackend(root / "repo")
+            sources = [SourceConfig(name="docs", path=src)]
+
+            # Dry-run should not persist anything
+            dry = run_backup(sources, ("*.tmp",), "local", "local", backend, dry_run=True)
+            self.assertTrue(dry.ok)
+            self.assertEqual(dry.new_files, 3)
+            self.assertEqual(dry.uploaded_objects, 2)  # "alpha" deduplicated
+            self.assertEqual(dry.deduplicated_objects, 1)
+            self.assertEqual(list_snapshots(backend), [])
+
+            # First real snapshot (also verify progress callback reaches 100%)
+            events: list[dict[str, object]] = []
+            r1 = run_backup(sources, ("*.tmp",), "local", "local", backend, on_progress=events.append)
+            self.assertTrue(r1.ok)
+            self.assertEqual(r1.new_files, 3)
+            self.assertEqual(r1.uploaded_objects, 2)
+            self.assertEqual(r1.deduplicated_objects, 1)
+            self.assertTrue(len(events) >= 2)
+            self.assertEqual(events[-1]["percent"], 100.0)
+            self.assertEqual(events[-1]["files_done"], 3)
+            self.assertEqual(events[-1]["files_total"], 3)
+
+            # Second run with no changes -> 0 uploads
+            r2 = run_backup(sources, ("*.tmp",), "local", "local", backend)
+            self.assertTrue(r2.ok)
+            self.assertEqual(r2.unchanged_files, 3)
+            self.assertEqual(r2.uploaded_objects, 0)
+
+            # Modify one file, delete one file, add a copy of existing content
+            (src / "sub" / "b.txt").write_text("beta-updated-content", encoding="utf-8")
+            # Bump mtime explicitly in case filesystem clock resolution is coarse
+            stat = (src / "sub" / "b.txt").stat()
+            os.utime(src / "sub" / "b.txt", ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+            (src / "dup.txt").unlink()
+            (src / "copy_of_a.txt").write_text("alpha", encoding="utf-8")
+
+            r3 = run_backup(sources, ("*.tmp",), "local", "local", backend)
+            self.assertTrue(r3.ok)
+            self.assertEqual(r3.new_files, 1)
+            self.assertEqual(r3.modified_files, 1)
+            self.assertEqual(r3.unchanged_files, 1)
+            self.assertEqual(r3.deleted_files, 1)
+            self.assertEqual(r3.uploaded_objects, 1)  # only beta-updated-content
+            self.assertEqual(r3.deduplicated_objects, 1)  # copy_of_a reused alpha
+
+            # Verify latest snapshot deeply
+            v_ok = verify_snapshot(backend, "local", snapshot_id="latest", deep=True)
+            self.assertTrue(v_ok.ok)
+            self.assertEqual(v_ok.checked_objects, 2)
+
+            # Restore latest snapshot and confirm contents
+            restore_dir = root / "restored"
+            rest = restore_snapshot(backend, "local", restore_dir, snapshot_id="latest")
+            self.assertTrue(rest.ok)
+            self.assertEqual(rest.restored_files, 3)
+            self.assertEqual((restore_dir / "docs" / "a.txt").read_text(encoding="utf-8"), "alpha")
+            self.assertEqual((restore_dir / "docs" / "copy_of_a.txt").read_text(encoding="utf-8"), "alpha")
+            self.assertEqual((restore_dir / "docs" / "sub" / "b.txt").read_text(encoding="utf-8"), "beta-updated-content")
+            self.assertFalse((restore_dir / "docs" / "ignore.tmp").exists())
+
+            # Partial restore from older snapshot r1
+            old_dir = root / "restored_old"
+            rest_old = restore_snapshot(backend, "local", old_dir, snapshot_id=r1.snapshot_id or "", path_prefix="docs/sub")
+            self.assertTrue(rest_old.ok)
+            self.assertEqual(rest_old.restored_files, 1)
+            self.assertEqual((old_dir / "docs" / "sub" / "b.txt").read_text(encoding="utf-8"), "beta")
+
+            # Existing file skip without --overwrite
+            rest_skip = restore_snapshot(backend, "local", old_dir, snapshot_id="latest", path_prefix="docs/sub")
+            self.assertEqual(rest_skip.skipped_files, 1)
+            self.assertEqual((old_dir / "docs" / "sub" / "b.txt").read_text(encoding="utf-8"), "beta")
+
+            # Corruption detection via deep verify
+            obj_keys = backend.list_keys("objects/")
+            backend.put_bytes(b"corrupted!", obj_keys[0])
+            v_bad = verify_snapshot(backend, "local", snapshot_id="latest", deep=True)
+            self.assertFalse(v_bad.ok)
+            self.assertEqual(v_bad.corrupted_objects, [obj_keys[0]])
+
+            # Restore detects checksum mismatch and removes corrupted output file
+            corrupt_restore_dir = root / "corrupt_restore"
+            rest_bad = restore_snapshot(backend, "local", corrupt_restore_dir, snapshot_id="latest")
+            self.assertFalse(rest_bad.ok)
+            self.assertTrue(rest_bad.errors)
+
+            # Missing object detection via shallow verify
+            backend.delete(obj_keys[0])
+            v_missing = verify_snapshot(backend, "local", snapshot_id="latest", deep=False)
+            self.assertFalse(v_missing.ok)
+            self.assertEqual(v_missing.missing_objects, [obj_keys[0]])
+            self.assertTrue(object_key("abcdef12").startswith("objects/ab/"))
+
+    def test_compressed_shrink_restores_exact_size_and_format(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "files"
+            src.mkdir()
+
+            # Highly compressible text file (should shrink dramatically)
+            doc_path = src / "invoice_report.csv"
+            original_text = "INVOICE,AMOUNT,STATUS\n" * 2000
+            doc_path.write_text(original_text, encoding="utf-8")
+            orig_doc_bytes = doc_path.read_bytes()
+
+            # Incompressible pseudo-random binary file (should NOT get stored bigger)
+            bin_path = src / "photo.bin"
+            rand_bytes = os.urandom(8192)
+            bin_path.write_bytes(rand_bytes)
+
+            backend = LocalBackend(root / "repo")
+            sources = [SourceConfig(name="sara", path=src)]
+
+            r1 = run_backup(sources, (), "local", "local", backend, compression=True, compression_level=6)
+            self.assertTrue(r1.ok)
+            self.assertEqual(r1.compressed_objects, 1)
+            self.assertGreater(r1.saved_bytes, len(orig_doc_bytes) // 2)
+            self.assertLess(r1.uploaded_bytes, len(orig_doc_bytes) + len(rand_bytes))
+
+            # Compressed file ends with .gz inside backup repo; incompressible stays raw
+            keys = backend.list_keys("objects/")
+            self.assertEqual(sum(1 for k in keys if k.endswith(".gz")), 1)
+            self.assertEqual(sum(1 for k in keys if not k.endswith(".gz")), 1)
+
+            # Deep verify decompresses .gz and matches original SHA-256
+            v = verify_snapshot(backend, "local", snapshot_id="latest", deep=True)
+            self.assertTrue(v.ok)
+            self.assertEqual(v.checked_objects, 2)
+
+            # Restore must recreate EXACT original filename, format (.csv/.bin), byte size, and bytes
+            restore_dir = root / "restored"
+            rest = restore_snapshot(backend, "local", restore_dir, snapshot_id="latest")
+            self.assertTrue(rest.ok)
+
+            restored_doc = restore_dir / "sara" / "invoice_report.csv"
+            restored_bin = restore_dir / "sara" / "photo.bin"
+            self.assertTrue(restored_doc.is_file())
+            self.assertTrue(restored_bin.is_file())
+            self.assertEqual(restored_doc.stat().st_size, len(orig_doc_bytes))
+            self.assertEqual(restored_doc.read_bytes(), orig_doc_bytes)
+            self.assertEqual(restored_bin.stat().st_size, len(rand_bytes))
+            self.assertEqual(restored_bin.read_bytes(), rand_bytes)
+
+
+if __name__ == "__main__":
+    unittest.main()
