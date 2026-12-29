@@ -1,0 +1,98 @@
+# Copy this file to config.toml and customize your source folders and targets.
+# Tip: On Windows, use single quotes ('C:\Users\...') so backslashes are literal.
+
+# Global exclude patterns (matched case-insensitively against filenames,
+# directory segments, and full relative POSIX paths).
+exclude = [
+    "*.tmp",
+    "*.temp",
+    "Thumbs.db",
+    "desktop.ini",
+    "$RECYCLE.BIN",
+    "__pycache__",
+    "node_modules",
+    ".git",
+]
+
+# ---------------------------------------------------------------------------
+# Sources to back up
+# ---------------------------------------------------------------------------
+[[sources]]
+name = "documents"
+path = 'C:\Users\Administrator\Documents'
+# Optional per-source excludes:
+# exclude = ["My Music/", "My Videos/"]
+
+# Add as many [[sources]] blocks as you need:
+# [[sources]]
+# name = "projects"
+# path = 'C:\Users\Administrator\Projects'
+# exclude = ["dist/", "build/", ".venv/"]
+
+# ---------------------------------------------------------------------------
+# Targets (enable one or more; failures on one target do not block others)
+# ---------------------------------------------------------------------------
+
+# 1. Local folder or external drive (requires only Python stdlib)
+[[targets]]
+name = "external_drive"
+type = "local"
+enabled = true
+path = 'D:\Backups\MyPC'
+
+# 2. AWS S3 (requires: pip install -r requirements-cloud.txt)
+# [[targets]]
+# name = "aws_s3"
+# type = "s3"
+# enabled = false
+# bucket = "my-backup-bucket"
+# prefix = "windows-pc"
+# region = "us-east-1"
+# Uses standard AWS credential chain (env vars, ~/.aws/credentials, or profile):
+# profile = "default"
+# access_key_env = "AWS_ACCESS_KEY_ID"
+# secret_key_env = "AWS_SECRET_ACCESS_KEY"
+
+# 3. Backblaze B2 / Cloudflare R2 / MinIO (S3-compatible)
+# [[targets]]
+# name = "backblaze_b2"
+# type = "s3"
+# enabled = false
+# bucket = "my-b2-bucket"
+# prefix = "windows-pc"
+# region = "us-west-004"
+# endpoint_url = "https://s3.us-west-004.backblazeb2.com"
+# access_key_env = "B2_KEY_ID"
+# secret_key_env = "B2_APPLICATION_KEY"
+
+# 4. Google Drive (requires: pip install -r requirements-cloud.txt)
+# [[targets]]
+# name = "google_drive"
+# type = "gdrive"
+# enabled = false
+# folder_id = "YOUR_DRIVE_FOLDER_ID"
+# Option A: Service account JSON key (share the Drive folder with the service account email)
+# service_account_file = './credentials/service-account.json'
+# Option B: OAuth desktop client (interactive sign-in once, then refreshes automatically)
+# client_secrets_file = './credentials/client_secret.json'
+# token_file = './credentials/gdrive_token.json'
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+[logging]
+level = "INFO"
+file = './logs/backup.log'
+max_bytes = 5242880  # 5 MiB per file
+backup_count = 5
+
+# ---------------------------------------------------------------------------
+# Windows Task Scheduler defaults
+# ---------------------------------------------------------------------------
+[schedule]
+task_name = "AutomatedBackupSystem"
+frequency = "daily"      # hourly | daily | weekly | onlogon
+time = "02:00"           # 24-hour HH:MM
+day_of_week = "SUN"      # Used when frequency = "weekly" (MON..SUN)
+interval_hours = 1       # Used when frequency = "hourly" (1..23)
+run_highest = false      # Set true only if backing up admin-only locations
