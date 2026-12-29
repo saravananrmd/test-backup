@@ -1,0 +1,342 @@
+"""GitHub Repository storage backend using the GitHub REST API (stdlib only)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from .base import StorageBackend, StorageError, normalize_key
+
+GITHUB_API_BASE = "https://api.github.com"
+MAX_GITHUB_FILE_BYTES = 95 * 1024 * 1024  # Safe margin below GitHub's 100 MB limit
+USER_AGENT = "AutomatedBackupSystem/0.1"
+
+
+def extract_github_repo(raw: str) -> str:
+    """Normalize ``owner/repo`` or a full GitHub repo URL to ``owner/repo``."""
+    value = raw.strip()
+    match = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", value, re.IGNORECASE)
+    if match:
+        return match.group(1)
+    cleaned = value.strip("/").removesuffix(".git")
+    return cleaned
+
+
+def _validate_repo_slug(repo: str) -> str:
+    slug = extract_github_repo(repo)
+    if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", slug):
+        raise StorageError(f"Invalid GitHub repository '{repo}'. Use 'owner/repo' or a GitHub URL.")
+    return slug
+
+
+def read_github_token(
+    *,
+    token: str | None = None,
+    token_env: str | None = None,
+    token_file: str | None = None,
+) -> str | None:
+    """Resolve a GitHub token from direct value, env var, or local token file."""
+    if token and token.strip():
+        return token.strip()
+    if token_env:
+        env_val = os.environ.get(token_env.strip(), "").strip()
+        if env_val:
+            return env_val
+    if token_file:
+        path = Path(token_file).expanduser()
+        if path.is_file():
+            content = path.read_text(encoding="utf-8").strip()
+            if content:
+                return content
+    return None
+
+
+def save_github_token(token_file: str | Path, token: str) -> Path:
+    """Save a GitHub Personal Access Token atomically to a local file."""
+    cleaned = token.strip()
+    if not cleaned:
+        raise StorageError("GitHub token cannot be empty.")
+    dest = Path(token_file).expanduser().resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".gh_tok_", dir=dest.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(cleaned)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dest
+
+
+def get_github_auth_status(
+    *,
+    repo: str | None = None,
+    branch: str = "main",
+    token_env: str | None = None,
+    token_file: str | None = None,
+) -> dict[str, Any]:
+    """Check GitHub token configuration without hitting the network."""
+    slug = extract_github_repo(repo) if repo else ""
+    env_name = (token_env or "").strip()
+    env_present = bool(env_name and os.environ.get(env_name, "").strip())
+    file_path = Path(token_file).expanduser() if token_file else None
+    file_present = bool(file_path and file_path.is_file() and file_path.read_text(encoding="utf-8").strip())
+    has_token = env_present or file_present
+
+    if not slug:
+        msg = "Enter your GitHub repository (owner/repo or URL)."
+    elif not has_token:
+        msg = "Add a GitHub Personal Access Token (save it below or set an env var)."
+    elif env_present:
+        msg = f"Ready using token from environment variable '{env_name}'."
+    else:
+        msg = "Token saved locally. Click 'Test Repo' to verify GitHub access."
+
+    return {
+        "repo": slug,
+        "branch": branch or "main",
+        "token_present": has_token,
+        "token_file_exists": file_present,
+        "token_source": "env" if env_present else ("file" if file_present else None),
+        "token_file": str(file_path) if file_path else None,
+        "message": msg,
+    }
+
+
+def _encode_path(path: str) -> str:
+    return "/".join(urllib.parse.quote(segment, safe="") for segment in path.split("/") if segment)
+
+
+class GitHubBackend(StorageBackend):
+    """Stores objects and manifests inside a GitHub repository via REST API."""
+
+    def __init__(
+        self,
+        repo: str,
+        *,
+        branch: str = "main",
+        prefix: str = "",
+        token: str | None = None,
+        token_env: str | None = None,
+        token_file: str | None = None,
+        api_base: str = GITHUB_API_BASE,
+        request_fn: Any = None,
+    ) -> None:
+        self.repo = _validate_repo_slug(repo)
+        self.branch = (branch or "main").strip()
+        self.prefix = normalize_key(prefix) if prefix else ""
+        self.api_base = api_base.rstrip("/")
+        self._token = read_github_token(token=token, token_env=token_env, token_file=token_file)
+        if not self._token:
+            raise StorageError(
+                "GitHub backend requires a Personal Access Token (save one in the Web UI or set 'token_env')."
+            )
+        self._request_fn = request_fn or self._default_request
+        self._sha_cache: dict[str, str] = {}
+
+    def _full_path(self, key: str) -> str:
+        norm = normalize_key(key)
+        return f"{self.prefix}/{norm}" if self.prefix else norm
+
+    def _strip_prefix(self, full_path: str) -> str:
+        if self.prefix and full_path.startswith(self.prefix + "/"):
+            return full_path[len(self.prefix) + 1 :]
+        return full_path
+
+    def _headers(self, *, accept: str = "application/vnd.github+json", has_body: bool = False) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": accept,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": USER_AGENT,
+        }
+        if has_body:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        return headers
+
+    def _default_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        body: bytes | None = None,
+    ) -> tuple[int, bytes]:
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return int(resp.status), resp.read()
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read()
+            return int(exc.code), err_body
+        except urllib.error.URLError as exc:
+            raise StorageError(f"Network error contacting GitHub API: {exc.reason}") from exc
+
+    def _api_error_message(self, status: int, data: bytes) -> str:
+        try:
+            parsed = json.loads(data.decode("utf-8"))
+            detail = parsed.get("message") or ""
+        except Exception:
+            detail = data.decode("utf-8", errors="replace").strip()
+        return f"GitHub API HTTP {status}: {detail or 'request failed'}"
+
+    def _contents_url(self, key: str, *, include_ref: bool = True) -> str:
+        encoded = _encode_path(self._full_path(key))
+        url = f"{self.api_base}/repos/{self.repo}/contents/{encoded}"
+        if include_ref:
+            url += f"?ref={urllib.parse.quote(self.branch, safe='')}"
+        return url
+
+    def get_repo_info(self) -> dict[str, Any]:
+        """Fetch repository metadata to verify access and permissions."""
+        url = f"{self.api_base}/repos/{self.repo}"
+        status, data = self._request_fn("GET", url, headers=self._headers(), body=None)
+        if status != 200:
+            raise StorageError(self._api_error_message(status, data))
+        meta = json.loads(data.decode("utf-8"))
+        return {
+            "full_name": str(meta.get("full_name") or self.repo),
+            "private": bool(meta.get("private", False)),
+            "default_branch": str(meta.get("default_branch") or self.branch),
+        }
+
+    def check_connection(self) -> None:
+        info = self.get_repo_info()
+        if not info.get("full_name"):
+            raise StorageError(f"Cannot access GitHub repository '{self.repo}'.")
+
+    def _get_file_sha(self, key: str) -> str | None:
+        status, data = self._request_fn("GET", self._contents_url(key), headers=self._headers(), body=None)
+        if status == 404:
+            return None
+        if status != 200:
+            raise StorageError(self._api_error_message(status, data))
+        meta = json.loads(data.decode("utf-8"))
+        if isinstance(meta, dict) and meta.get("sha"):
+            sha = str(meta["sha"])
+            self._sha_cache[key] = sha
+            return sha
+        return None
+
+    def exists(self, key: str) -> bool:
+        return self._get_file_sha(key) is not None
+
+    def put_bytes(self, data: bytes, key: str) -> None:
+        if len(data) > MAX_GITHUB_FILE_BYTES:
+            raise StorageError(
+                f"File '{key}' is {len(data)} bytes, exceeding GitHub's ~95 MB single-file API limit."
+            )
+        existing_sha = self._sha_cache.get(key) or self._get_file_sha(key)
+        payload: dict[str, Any] = {
+            "message": f"backup: update {normalize_key(key)}",
+            "content": base64.b64encode(data).decode("ascii"),
+            "branch": self.branch,
+        }
+        if existing_sha:
+            payload["sha"] = existing_sha
+
+        body = json.dumps(payload).encode("utf-8")
+        status, resp_data = self._request_fn(
+            "PUT",
+            self._contents_url(key, include_ref=False),
+            headers=self._headers(has_body=True),
+            body=body,
+        )
+        if status not in {200, 201}:
+            raise StorageError(self._api_error_message(status, resp_data))
+        try:
+            parsed = json.loads(resp_data.decode("utf-8"))
+            new_sha = parsed.get("content", {}).get("sha")
+            if new_sha:
+                self._sha_cache[key] = str(new_sha)
+        except Exception:
+            pass
+
+    def put_file(self, local_path: Path, key: str) -> None:
+        try:
+            size = local_path.stat().st_size
+            if size > MAX_GITHUB_FILE_BYTES:
+                raise StorageError(
+                    f"File '{local_path}' is {size} bytes, exceeding GitHub's ~95 MB single-file API limit."
+                )
+            data = local_path.read_bytes()
+        except OSError as exc:
+            raise StorageError(f"Failed to read '{local_path}': {exc}") from exc
+        self.put_bytes(data, key)
+
+    def get_bytes(self, key: str) -> bytes:
+        status, data = self._request_fn(
+            "GET",
+            self._contents_url(key),
+            headers=self._headers(accept="application/vnd.github.raw"),
+            body=None,
+        )
+        if status == 404:
+            raise StorageError(f"GitHub object not found: '{key}'")
+        if status != 200:
+            raise StorageError(self._api_error_message(status, data))
+        return data
+
+    def get_file(self, key: str, local_path: Path) -> None:
+        data = self.get_bytes(key)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            local_path.write_bytes(data)
+        except OSError as exc:
+            raise StorageError(f"Failed to write '{local_path}': {exc}") from exc
+
+    def list_keys(self, prefix: str = "") -> list[str]:
+        norm_prefix = normalize_key(prefix) if prefix else ""
+        full_prefix = f"{self.prefix}/{norm_prefix}" if self.prefix and norm_prefix else (self.prefix or norm_prefix)
+        url = f"{self.api_base}/repos/{self.repo}/git/trees/{urllib.parse.quote(self.branch, safe='')}?recursive=1"
+        status, data = self._request_fn("GET", url, headers=self._headers(), body=None)
+        if status in {404, 409}:
+            # Empty repository or branch not created yet.
+            return []
+        if status != 200:
+            raise StorageError(self._api_error_message(status, data))
+        parsed = json.loads(data.decode("utf-8"))
+        keys: list[str] = []
+        for item in parsed.get("tree", []):
+            if item.get("type") != "blob":
+                continue
+            item_path = str(item.get("path") or "")
+            if not full_prefix or item_path.startswith(full_prefix):
+                rel = self._strip_prefix(item_path)
+                if item.get("sha"):
+                    self._sha_cache[rel] = str(item["sha"])
+                keys.append(rel)
+        return sorted(keys)
+
+    def delete(self, key: str) -> None:
+        existing_sha = self._get_file_sha(key)
+        if not existing_sha:
+            return
+        payload = {
+            "message": f"backup: delete {normalize_key(key)}",
+            "sha": existing_sha,
+            "branch": self.branch,
+        }
+        status, resp_data = self._request_fn(
+            "DELETE",
+            self._contents_url(key, include_ref=False),
+            headers=self._headers(has_body=True),
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        if status not in {200, 204}:
+            raise StorageError(self._api_error_message(status, resp_data))
+        self._sha_cache.pop(key, None)
