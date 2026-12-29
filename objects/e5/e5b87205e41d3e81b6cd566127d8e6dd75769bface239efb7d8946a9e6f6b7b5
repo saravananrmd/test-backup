@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from unittest import mock
+
+from backup_system.logging_utils import close_managed_handlers
+from backup_system.web import BackupWebServer, WebAppState, serialize_config_toml
+
+
+class WebUiTests(unittest.TestCase):
+    def _req(
+        self,
+        base_url: str,
+        path: str,
+        *,
+        method: str = "GET",
+        body: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, str]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req_headers = dict(headers or {})
+        if data is not None:
+            req_headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{base_url}{path}", data=data, headers=req_headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8")
+
+    def _wait_for_job(self, base_url: str, timeout: float = 5.0) -> dict[str, object]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            code, raw = self._req(base_url, "/api/job")
+            self.assertEqual(code, 200)
+            job = json.loads(raw)
+            if job["status"] != "running":
+                return job
+            time.sleep(0.05)
+        self.fail("Background job did not complete in time.")
+
+    def test_web_ui_and_api_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "docs"
+            src.mkdir()
+            (src / "hello.txt").write_text("web ui backup test", encoding="utf-8")
+            repo = root / "repo"
+            restore_dir = root / "restored"
+            cfg_path = root / "config.toml"
+
+            state = WebAppState(cfg_path, allowed_host="127.0.0.1")
+            server = BackupWebServer(("127.0.0.1", 0), state)
+            port = server.server_address[1]
+            base_url = f"http://127.0.0.1:{port}"
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # Static UI assets
+                code, html = self._req(base_url, "/")
+                self.assertEqual(code, 200)
+                self.assertIn("Automated Backup System", html)
+
+                code, css = self._req(base_url, "/static/app.css")
+                self.assertEqual(code, 200)
+                self.assertIn("--primary", css)
+
+                code, js = self._req(base_url, "/static/app.js")
+                self.assertEqual(code, 200)
+                self.assertIn("/api/overview", js)
+
+                # DNS rebinding guard
+                code, _ = self._req(base_url, "/api/overview", headers={"Host": "evil.example.com"})
+                self.assertEqual(code, 403)
+
+                # Missing config initially
+                code, raw = self._req(base_url, "/api/overview")
+                self.assertEqual(code, 200)
+                self.assertFalse(json.loads(raw)["config_exists"])
+
+                # Drives endpoint
+                code, raw = self._req(base_url, "/api/drives")
+                self.assertEqual(code, 200)
+                self.assertTrue(isinstance(json.loads(raw)["drives"], list))
+
+                # Structured config defaults when config.toml does not exist
+                code, raw = self._req(base_url, "/api/config/structured")
+                self.assertEqual(code, 200)
+                defaults = json.loads(raw)
+                self.assertFalse(defaults["exists"])
+                self.assertTrue(len(defaults["sources"]) >= 1)
+                self.assertTrue(len(defaults["targets"]) >= 1)
+
+                # Browse folder endpoint (mocked dialog so test runs headless)
+                with mock.patch("backup_system.web._open_folder_dialog", return_value=str(src)):
+                    code, raw = self._req(
+                        base_url,
+                        "/api/browse-folder",
+                        method="POST",
+                        body={"initial_dir": str(root), "title": "Pick Source"},
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(raw)["path"], str(src))
+
+                # Browse file endpoint (mocked JSON file dialog)
+                cs_file = root / "client_secret.json"
+                cs_file.write_text('{"installed": {}}', encoding="utf-8")
+                with mock.patch("backup_system.web._open_file_dialog", return_value=str(cs_file)):
+                    code, raw = self._req(base_url, "/api/browse-file", method="POST", body={"title": "Pick JSON"})
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(raw)["path"], str(cs_file))
+
+                # Google Drive status + mocked OAuth login + logout
+                tok_file = root / "gdrive_token.json"
+                with mock.patch("backup_system.backends.gdrive.google_libs_installed", return_value=True):
+                    code, raw = self._req(
+                        base_url,
+                        f"/api/gdrive/status?target=gd&client_secrets_file={cs_file.as_posix()}&token_file={tok_file.as_posix()}",
+                    )
+                    self.assertEqual(code, 200)
+                    st = json.loads(raw)
+                    self.assertEqual(st["mode"], "oauth")
+                    self.assertFalse(st["signed_in"])
+
+                def _fake_login(cs: str, tok: str, open_browser: bool = True) -> Path:
+                    Path(tok).write_text('{"refresh_token": "abc"}', encoding="utf-8")
+                    return Path(tok)
+
+                with mock.patch("backup_system.web.run_gdrive_oauth_login", side_effect=_fake_login):
+                    code, raw = self._req(
+                        base_url,
+                        "/api/gdrive/login",
+                        method="POST",
+                        body={"target": "gd", "client_secrets_file": str(cs_file), "token_file": str(tok_file)},
+                    )
+                    self.assertEqual(code, 202)
+                    login_job = self._wait_for_job(base_url)
+                    self.assertEqual(login_job["status"], "done")
+                    self.assertTrue(tok_file.is_file())
+
+                code, raw = self._req(
+                    base_url,
+                    "/api/gdrive/logout",
+                    method="POST",
+                    body={"target": "gd", "token_file": str(tok_file)},
+                )
+                self.assertEqual(code, 200)
+                self.assertFalse(tok_file.exists())
+
+                # GitHub token save + status + mocked repo test + remove token
+                gh_tok = root / "gh_token.txt"
+                code, raw = self._req(
+                    base_url,
+                    "/api/github/token",
+                    method="POST",
+                    body={"target": "gh", "token": "ghp_secret123", "token_file": str(gh_tok)},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(gh_tok.is_file())
+
+                code, raw = self._req(
+                    base_url,
+                    f"/api/github/status?target=gh&repo=alice/backups&token_file={gh_tok.as_posix()}",
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(raw)["token_present"])
+
+                with mock.patch(
+                    "backup_system.backends.github.GitHubBackend.get_repo_info",
+                    return_value={"full_name": "alice/backups", "private": True, "default_branch": "main"},
+                ):
+                    code, raw = self._req(
+                        base_url,
+                        "/api/github/test",
+                        method="POST",
+                        body={"target": "gh", "repo": "https://github.com/alice/backups", "token_file": str(gh_tok)},
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertIn("alice/backups", json.loads(raw)["message"])
+
+                code, _ = self._req(
+                    base_url,
+                    "/api/github/logout",
+                    method="POST",
+                    body={"target": "gh", "token_file": str(gh_tok)},
+                )
+                self.assertEqual(code, 200)
+                self.assertFalse(gh_tok.exists())
+
+                # Structured config rejects target inside source
+                code, _ = self._req(
+                    base_url,
+                    "/api/config/structured",
+                    method="POST",
+                    body={
+                        "sources": [{"name": "docs", "path": str(src)}],
+                        "targets": [{"name": "bad", "type": "local", "enabled": True, "path": str(src / "sub")}],
+                    },
+                )
+                self.assertEqual(code, 400)
+                self.assertFalse(cfg_path.exists())
+
+                # Structured config saves valid config with Windows path + apostrophe safety check
+                quoted_toml = serialize_config_toml(
+                    {
+                        "exclude": ["*.tmp"],
+                        "sources": [{"name": "bob", "path": r"C:\Users\Bob's PC\Docs"}],
+                        "targets": [{"name": "local_backup", "type": "local", "enabled": True, "path": r"D:\Backups"}],
+                    }
+                )
+                self.assertIn("Bob's PC", quoted_toml)
+
+                code, _ = self._req(
+                    base_url,
+                    "/api/config/structured",
+                    method="POST",
+                    body={
+                        "exclude": ["*.tmp"],
+                        "sources": [{"name": "docs", "path": str(src), "exclude": []}],
+                        "targets": [{"name": "local_repo", "type": "local", "enabled": True, "path": str(repo)}],
+                        "logging": {"level": "INFO", "file": str(root / "backup.log")},
+                        "schedule": {"task_name": "WebUiTestTask", "frequency": "daily", "time": "04:00"},
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(cfg_path.is_file())
+
+                # Invalid raw TOML config rejected without overwriting existing file
+                code, raw = self._req(base_url, "/api/config", method="PUT", body={"content": "invalid = ["})
+                self.assertEqual(code, 400)
+
+                # Valid raw TOML config still works
+                toml_text = f"""
+exclude = ["*.tmp"]
+
+[[sources]]
+name = "docs"
+path = '{src}'
+
+[[targets]]
+name = "local_repo"
+type = "local"
+path = '{repo}'
+
+[logging]
+level = "INFO"
+file = '{root / "backup.log"}'
+
+[schedule]
+task_name = "WebUiTestTask"
+frequency = "daily"
+time = "04:00"
+"""
+                code, raw = self._req(base_url, "/api/config", method="PUT", body={"content": toml_text})
+                self.assertEqual(code, 200)
+                self.assertTrue(cfg_path.is_file())
+
+                code, raw = self._req(base_url, "/api/config")
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(raw)["exists"])
+
+                # Dry run backup
+                code, raw = self._req(base_url, "/api/backup", method="POST", body={"dry_run": True})
+                self.assertEqual(code, 202)
+                job = self._wait_for_job(base_url)
+                self.assertEqual(job["status"], "done")
+                self.assertEqual(job["action"], "dry-run")
+
+                # Real backup (with shrink enabled)
+                code, raw = self._req(base_url, "/api/backup", method="POST", body={"dry_run": False, "compression": True})
+                self.assertEqual(code, 202)
+                job = self._wait_for_job(base_url)
+                self.assertEqual(job["status"], "done")
+                self.assertEqual(job["results"][0]["new_files"], 1)
+                self.assertEqual(job["progress"]["percent"], 100.0)
+                self.assertEqual(job["progress"]["phase"], "done")
+                self.assertEqual(job["progress"]["files_done"], 1)
+                self.assertEqual(job["progress"]["files_total"], 1)
+
+                # Overview & snapshots reflect backup
+                code, raw = self._req(base_url, "/api/overview")
+                overview = json.loads(raw)
+                self.assertEqual(overview["targets"][0]["status"], "ready")
+                self.assertEqual(overview["targets"][0]["latest_snapshot"]["total_files"], 1)
+
+                code, raw = self._req(base_url, "/api/snapshots")
+                snaps = json.loads(raw)["targets"][0]["snapshots"]
+                self.assertEqual(len(snaps), 1)
+                snap_id = snaps[0]["snapshot_id"]
+
+                # Deep verify
+                code, _ = self._req(
+                    base_url,
+                    "/api/verify",
+                    method="POST",
+                    body={"target": "local_repo", "snapshot": snap_id, "deep": True},
+                )
+                self.assertEqual(code, 202)
+                job = self._wait_for_job(base_url)
+                self.assertEqual(job["status"], "done")
+                self.assertTrue(job["results"][0]["ok"])
+
+                # Restore
+                code, _ = self._req(
+                    base_url,
+                    "/api/restore",
+                    method="POST",
+                    body={"target": "local_repo", "snapshot": snap_id, "dest": str(restore_dir)},
+                )
+                self.assertEqual(code, 202)
+                job = self._wait_for_job(base_url)
+                self.assertEqual(job["status"], "done")
+                self.assertEqual(
+                    (restore_dir / "docs" / "hello.txt").read_text(encoding="utf-8"),
+                    "web ui backup test",
+                )
+
+                # Schedule preview (dry run)
+                code, raw = self._req(
+                    base_url,
+                    "/api/schedule",
+                    method="POST",
+                    body={"action": "install", "dry_run": True, "frequency": "daily", "time": "03:00"},
+                )
+                self.assertEqual(code, 200)
+                sched_preview = json.loads(raw)
+                self.assertIn("schtasks", sched_preview["command"])
+
+                # Logs endpoint
+                code, raw = self._req(base_url, "/api/logs?lines=50")
+                self.assertEqual(code, 200)
+                logs_data = json.loads(raw)
+                self.assertTrue(logs_data["exists"])
+                self.assertTrue(len(logs_data["lines"]) >= 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+                close_managed_handlers()
+
+
+if __name__ == "__main__":
+    unittest.main()
