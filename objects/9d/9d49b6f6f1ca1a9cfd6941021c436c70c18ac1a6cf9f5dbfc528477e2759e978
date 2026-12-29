@@ -1,0 +1,54 @@
+"""Abstract storage backend interface."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from pathlib import Path
+
+
+class StorageError(RuntimeError):
+    """Raised when a storage backend operation fails."""
+
+
+def normalize_key(key: str) -> str:
+    """Normalize storage keys to clean forward-slash relative paths."""
+    parts = [p for p in key.replace("\\", "/").split("/") if p]
+    if any(p in {".", ".."} for p in parts):
+        raise StorageError(f"Unsafe storage key: {key!r}")
+    return "/".join(parts)
+
+
+class StorageBackend(ABC):
+    """Minimal key/object storage interface shared by all backup targets."""
+
+    @abstractmethod
+    def check_connection(self) -> None:
+        """Validate that the target storage is reachable and writable."""
+
+    @abstractmethod
+    def exists(self, key: str) -> bool:
+        """Return True if an object exists at ``key``."""
+
+    @abstractmethod
+    def put_file(self, local_path: Path, key: str) -> None:
+        """Store the contents of ``local_path`` at ``key``."""
+
+    @abstractmethod
+    def put_bytes(self, data: bytes, key: str) -> None:
+        """Store raw ``data`` bytes at ``key``."""
+
+    @abstractmethod
+    def get_bytes(self, key: str) -> bytes:
+        """Read and return raw bytes stored at ``key``."""
+
+    @abstractmethod
+    def get_file(self, key: str, local_path: Path) -> None:
+        """Download/copy object at ``key`` to ``local_path``."""
+
+    @abstractmethod
+    def list_keys(self, prefix: str = "") -> list[str]:
+        """Return all object keys starting with ``prefix`` (POSIX paths)."""
+
+    @abstractmethod
+    def delete(self, key: str) -> None:
+        """Delete object at ``key`` if it exists."""
