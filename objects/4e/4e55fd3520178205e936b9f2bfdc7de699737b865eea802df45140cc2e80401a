@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+import base64
+import json
+import tempfile
+import unittest
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+from backup_system.backends.base import StorageError
+from backup_system.backends.github import (
+    GitHubBackend,
+    extract_github_repo,
+    get_github_auth_status,
+    save_github_token,
+)
+
+
+class _FakeGitHubApi:
+    def __init__(self) -> None:
+        self.files: dict[str, tuple[str, bytes]] = {}
+        self._counter = 1
+
+    def _next_sha(self) -> str:
+        val = f"sha{self._counter:08d}"
+        self._counter += 1
+        return val
+
+    def __call__(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        body: bytes | None = None,
+    ) -> tuple[int, bytes]:
+        parsed = urllib.parse.urlparse(url)
+        path = parsed.path
+
+        if method == "GET" and path == "/repos/alice/backups":
+            return 200, json.dumps(
+                {"full_name": "alice/backups", "private": True, "default_branch": "main"}
+            ).encode("utf-8")
+
+        if method == "GET" and path.startswith("/repos/alice/backups/git/trees/"):
+            if not self.files:
+                return 404, json.dumps({"message": "Not Found"}).encode("utf-8")
+            tree = [
+                {"path": k, "type": "blob", "sha": sha}
+                for k, (sha, _) in sorted(self.files.items())
+            ]
+            return 200, json.dumps({"tree": tree}).encode("utf-8")
+
+        prefix = "/repos/alice/backups/contents/"
+        if path.startswith(prefix):
+            rel = urllib.parse.unquote(path[len(prefix) :])
+            if method == "GET":
+                if rel not in self.files:
+                    return 404, json.dumps({"message": "Not Found"}).encode("utf-8")
+                sha, data = self.files[rel]
+                if headers.get("Accept") == "application/vnd.github.raw":
+                    return 200, data
+                return 200, json.dumps(
+                    {
+                        "path": rel,
+                        "sha": sha,
+                        "content": base64.b64encode(data).decode("ascii"),
+                    }
+                ).encode("utf-8")
+
+            if method == "PUT":
+                payload = json.loads((body or b"{}").decode("utf-8"))
+                raw = base64.b64decode(payload["content"])
+                sha = self._next_sha()
+                existed = rel in self.files
+                self.files[rel] = (sha, raw)
+                return (200 if existed else 201), json.dumps({"content": {"sha": sha}}).encode("utf-8")
+
+            if method == "DELETE":
+                if rel not in self.files:
+                    return 404, json.dumps({"message": "Not Found"}).encode("utf-8")
+                del self.files[rel]
+                return 200, json.dumps({}).encode("utf-8")
+
+        return 404, json.dumps({"message": f"Unhandled {method} {url}"}).encode("utf-8")
+
+
+class GitHubBackendTests(unittest.TestCase):
+    def test_extract_repo_slug(self) -> None:
+        self.assertEqual(extract_github_repo("alice/backups"), "alice/backups")
+        self.assertEqual(extract_github_repo("https://github.com/alice/backups"), "alice/backups")
+        self.assertEqual(extract_github_repo("https://github.com/alice/backups.git"), "alice/backups")
+
+    def test_token_save_and_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "credentials" / "gh.txt"
+            st_before = get_github_auth_status(repo="alice/backups", token_file=str(tok_path))
+            self.assertFalse(st_before["token_present"])
+
+            save_github_token(tok_path, "ghp_testtoken123")
+            st_after = get_github_auth_status(repo="alice/backups", token_file=str(tok_path))
+            self.assertTrue(st_after["token_present"])
+            self.assertEqual(st_after["token_source"], "file")
+
+    def test_github_backend_round_trip(self) -> None:
+        api = _FakeGitHubApi()
+        backend = GitHubBackend(
+            "https://github.com/alice/backups.git",
+            branch="main",
+            prefix="pc1",
+            token="ghp_fake",
+            request_fn=api,
+        )
+        backend.check_connection()
+        self.assertEqual(backend.list_keys(), [])
+        self.assertFalse(backend.exists("latest.json"))
+
+        backend.put_bytes(b'{"snapshot_id":"s1"}', "latest.json")
+        self.assertTrue(backend.exists("latest.json"))
+        self.assertEqual(backend.get_bytes("latest.json"), b'{"snapshot_id":"s1"}')
+        backend.put_bytes(b'{"snapshot_id":"s2"}', "latest.json")
+        self.assertEqual(backend.get_bytes("latest.json"), b'{"snapshot_id":"s2"}')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "doc.txt"
+            src.write_bytes(b"github backup payload")
+            backend.put_file(src, "objects/ab/abcdef")
+
+            dest = Path(tmp) / "out.txt"
+            backend.get_file("objects/ab/abcdef", dest)
+            self.assertEqual(dest.read_bytes(), b"github backup payload")
+
+        self.assertEqual(backend.list_keys("objects/"), ["objects/ab/abcdef"])
+        self.assertEqual(backend.list_keys(), ["latest.json", "objects/ab/abcdef"])
+
+        backend.delete("latest.json")
+        self.assertFalse(backend.exists("latest.json"))
+
+    def test_requires_token(self) -> None:
+        with self.assertRaises(StorageError):
+            GitHubBackend("alice/backups", token=None, token_file="nonexistent_token.txt")
+
+
+if __name__ == "__main__":
+    unittest.main()
