@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+
+from backup_system.cli import main
+
+
+class CliTests(unittest.TestCase):
+    def test_end_to_end_cli_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "documents"
+            src.mkdir()
+            (src / "notes.txt").write_text("hello cli backup", encoding="utf-8")
+            repo = root / "backup_repo"
+            restore_dir = root / "restored"
+
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                f"""
+exclude = ["*.tmp"]
+
+[[sources]]
+name = "documents"
+path = '{src}'
+
+[[targets]]
+name = "local_repo"
+type = "local"
+path = '{repo}'
+
+[schedule]
+task_name = "TestBackupTask"
+frequency = "daily"
+time = "02:00"
+""",
+                encoding="utf-8",
+            )
+
+            def _run(*argv: str) -> tuple[int, str]:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = main(list(argv))
+                return code, buf.getvalue()
+
+            code, out = _run("backup", "--config", str(cfg_path), "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertIn("DRY-RUN", out)
+
+            code, out = _run("backup", "--config", str(cfg_path))
+            self.assertEqual(code, 0)
+            self.assertIn("+1 new", out)
+
+            code, out = _run("status", "--config", str(cfg_path))
+            self.assertEqual(code, 0)
+            self.assertIn("READY", out)
+
+            code, out = _run("snapshots", "--config", str(cfg_path))
+            self.assertEqual(code, 0)
+            self.assertIn("1 files", out)
+
+            code, out = _run("verify", "--config", str(cfg_path), "--deep")
+            self.assertEqual(code, 0)
+            self.assertIn("VERIFY OK", out)
+
+            code, out = _run("restore", "--config", str(cfg_path), "--dest", str(restore_dir))
+            self.assertEqual(code, 0)
+            self.assertEqual((restore_dir / "documents" / "notes.txt").read_text(encoding="utf-8"), "hello cli backup")
+
+            code, out = _run("schedule", "install", "--config", str(cfg_path), "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertIn("schtasks", out)
+            self.assertIn("TestBackupTask", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
