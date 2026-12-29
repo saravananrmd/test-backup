@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=65.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "automated-backup-system"
+version = "0.1.0"
+description = "Incremental backup CLI supporting local/external drives, S3-compatible cloud storage, Google Drive, and Windows Task Scheduler."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+s3 = ["boto3>=1.34"]
+gdrive = [
+    "google-api-python-client>=2.100",
+    "google-auth>=2.23",
+    "google-auth-oauthlib>=1.1",
+]
+cloud = [
+    "boto3>=1.34",
+    "google-api-python-client>=2.100",
+    "google-auth>=2.23",
+    "google-auth-oauthlib>=1.1",
+]
+
+[project.scripts]
+backup-system = "backup_system.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+backup_system = ["web/*.html", "web/*.css", "web/*.js"]
