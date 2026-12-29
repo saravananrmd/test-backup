@@ -1,0 +1,68 @@
+"""Logging setup for console and optional rotating log file output."""
+
+from __future__ import annotations
+
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+LOG_FORMAT = "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s"
+_CURRENT_SIGNATURE: tuple[int, str | None, int, int] | None = None
+
+
+def close_managed_handlers() -> None:
+    """Close and remove handlers managed by ``configure_logging``."""
+    global _CURRENT_SIGNATURE
+    logger = logging.getLogger("backup_system")
+    for handler in list(logger.handlers):
+        if getattr(handler, "_backup_system_managed", False):
+            logger.removeHandler(handler)
+            handler.close()
+    _CURRENT_SIGNATURE = None
+
+
+def configure_logging(
+    level: str = "INFO",
+    log_file: Path | None = None,
+    max_bytes: int = 5 * 1024 * 1024,
+    backup_count: int = 5,
+) -> logging.Logger:
+    """Configure logger for the backup system without leaking file handles."""
+    global _CURRENT_SIGNATURE
+    logger = logging.getLogger("backup_system")
+    resolved_level = getattr(logging, level.upper(), logging.INFO)
+    resolved_file = str(log_file.resolve()) if log_file is not None else None
+    signature = (resolved_level, resolved_file, max_bytes, backup_count)
+
+    if _CURRENT_SIGNATURE == signature and any(
+        getattr(h, "_backup_system_managed", False) for h in logger.handlers
+    ):
+        return logger
+
+    close_managed_handlers()
+    logger.setLevel(resolved_level)
+    logger.propagate = False
+
+    formatter = logging.Formatter(LOG_FORMAT)
+
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(resolved_level)
+    console_handler.setFormatter(formatter)
+    console_handler._backup_system_managed = True  # type: ignore[attr-defined]
+    logger.addHandler(console_handler)
+
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            log_file,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(resolved_level)
+        file_handler.setFormatter(formatter)
+        file_handler._backup_system_managed = True  # type: ignore[attr-defined]
+        logger.addHandler(file_handler)
+
+    _CURRENT_SIGNATURE = signature
+    return logger
