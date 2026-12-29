@@ -1,0 +1,193 @@
+"""Windows Task Scheduler integration via `schtasks.exe`."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+from .config import ScheduleConfig
+
+VALID_DAYS = frozenset({"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"})
+TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class SchedulerError(RuntimeError):
+    """Raised when scheduler validation or `schtasks` execution fails."""
+
+
+def _require_windows() -> None:
+    if sys.platform != "win32":
+        raise SchedulerError("Windows Task Scheduler integration is only supported on Windows.")
+
+
+def _sanitize_filename(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("._-")
+    return cleaned or "backup_task"
+
+
+def _resolve_launcher_command(python_exe: str, config_path: Path, project_root: Path | None = None) -> str:
+    """Build the command executed inside the generated `.cmd` runner script."""
+    root = (project_root or Path(__file__).resolve().parents[2]).resolve()
+    backup_py = root / "backup.py"
+    if backup_py.is_file():
+        return f'"{python_exe}" "{backup_py}" backup --config "{config_path}"'
+    return f'"{python_exe}" -m backup_system backup --config "{config_path}"'
+
+
+def render_runner_script(
+    python_exe: str,
+    config_path: Path,
+    *,
+    project_root: Path | None = None,
+) -> str:
+    """Render a Windows batch script that runs the backup reliably with spaced paths."""
+    command = _resolve_launcher_command(python_exe, config_path.resolve(), project_root=project_root)
+    return "\r\n".join(
+        [
+            "@echo off",
+            "setlocal",
+            f'cd /d "{config_path.resolve().parent}"',
+            command,
+            "exit /b %ERRORLEVEL%",
+            "",
+        ]
+    )
+
+
+def default_runner_path(config_path: Path, task_name: str) -> Path:
+    """Return the default path for the generated runner `.cmd` script."""
+    return config_path.resolve().parent / f"run_{_sanitize_filename(task_name)}.cmd"
+
+
+def build_create_command(
+    schedule: ScheduleConfig,
+    runner_script: Path,
+    *,
+    task_name: str | None = None,
+    frequency: str | None = None,
+    start_time: str | None = None,
+    day_of_week: str | None = None,
+    interval_hours: int | None = None,
+    run_highest: bool | None = None,
+) -> list[str]:
+    """Build the `schtasks /Create` argument list."""
+    name = (task_name or schedule.task_name).strip()
+    if not name:
+        raise SchedulerError("Task name cannot be empty.")
+
+    freq = (frequency or schedule.frequency).lower()
+    time_val = (start_time or schedule.time).strip()
+    day_val = (day_of_week or schedule.day_of_week).strip().upper()
+    hours = interval_hours if interval_hours is not None else schedule.interval_hours
+    highest = schedule.run_highest if run_highest is None else run_highest
+
+    tr_value = str(runner_script.resolve())
+    if " " in tr_value and not (tr_value.startswith('"') and tr_value.endswith('"')):
+        tr_value = f'"{tr_value}"'
+
+    cmd = [
+        "schtasks",
+        "/Create",
+        "/F",
+        "/TN",
+        name,
+        "/TR",
+        tr_value,
+    ]
+
+    if freq == "daily":
+        if not TIME_RE.match(time_val):
+            raise SchedulerError(f"Invalid start time '{time_val}'. Use 24-hour HH:MM format (e.g. 02:00).")
+        cmd.extend(["/SC", "DAILY", "/ST", time_val])
+    elif freq == "weekly":
+        if not TIME_RE.match(time_val):
+            raise SchedulerError(f"Invalid start time '{time_val}'. Use 24-hour HH:MM format (e.g. 02:00).")
+        if day_val not in VALID_DAYS:
+            raise SchedulerError(f"Invalid day_of_week '{day_val}'. Expected one of: {', '.join(sorted(VALID_DAYS))}.")
+        cmd.extend(["/SC", "WEEKLY", "/D", day_val, "/ST", time_val])
+    elif freq == "hourly":
+        if not (1 <= hours <= 23):
+            raise SchedulerError(f"Invalid interval_hours '{hours}'. Expected an integer between 1 and 23.")
+        cmd.extend(["/SC", "HOURLY", "/MO", str(hours)])
+        if time_val:
+            if not TIME_RE.match(time_val):
+                raise SchedulerError(f"Invalid start time '{time_val}'. Use 24-hour HH:MM format (e.g. 02:00).")
+            cmd.extend(["/ST", time_val])
+    elif freq == "onlogon":
+        cmd.extend(["/SC", "ONLOGON"])
+    else:
+        raise SchedulerError(f"Unsupported schedule frequency '{freq}'.")
+
+    if highest:
+        cmd.extend(["/RL", "HIGHEST"])
+
+    return cmd
+
+
+def _run_schtasks(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    _require_windows()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except FileNotFoundError as exc:
+        raise SchedulerError("`schtasks.exe` was not found on this system.") from exc
+    return proc
+
+
+def install_task(
+    schedule: ScheduleConfig,
+    config_path: Path,
+    *,
+    python_exe: str | None = None,
+    runner_path: Path | None = None,
+    dry_run: bool = False,
+    task_name: str | None = None,
+    frequency: str | None = None,
+    start_time: str | None = None,
+    day_of_week: str | None = None,
+    interval_hours: int | None = None,
+    run_highest: bool | None = None,
+) -> tuple[list[str], Path, str, subprocess.CompletedProcess[str] | None]:
+    """Create or update the Windows Scheduled Task and its `.cmd` launcher."""
+    effective_name = (task_name or schedule.task_name).strip()
+    script_path = (runner_path or default_runner_path(config_path, effective_name)).resolve()
+    exe = python_exe or sys.executable
+    script_content = render_runner_script(exe, config_path)
+    cmd = build_create_command(
+        schedule,
+        script_path,
+        task_name=effective_name,
+        frequency=frequency,
+        start_time=start_time,
+        day_of_week=day_of_week,
+        interval_hours=interval_hours,
+        run_highest=run_highest,
+    )
+
+    if dry_run:
+        return cmd, script_path, script_content, None
+
+    _require_windows()
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path.write_text(script_content, encoding="utf-8", newline="")
+    proc = _run_schtasks(cmd)
+    return cmd, script_path, script_content, proc
+
+
+def query_task(task_name: str) -> subprocess.CompletedProcess[str]:
+    """Query status of a Windows Scheduled Task."""
+    return _run_schtasks(["schtasks", "/Query", "/TN", task_name, "/V", "/FO", "LIST"])
+
+
+def run_task(task_name: str) -> subprocess.CompletedProcess[str]:
+    """Trigger a Windows Scheduled Task immediately."""
+    return _run_schtasks(["schtasks", "/Run", "/TN", task_name])
+
+
+def remove_task(task_name: str, runner_path: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """Delete a Windows Scheduled Task and optionally remove its `.cmd` launcher."""
+    proc = _run_schtasks(["schtasks", "/Delete", "/TN", task_name, "/F"])
+    if proc.returncode == 0 and runner_path is not None:
+        runner_path.unlink(missing_ok=True)
+    return proc
