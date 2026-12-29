@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+import io
+import re
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from backup_system.backends.gdrive import FOLDER_MIME, GoogleDriveBackend
+
+
+class _FakeMediaUpload:
+    def __init__(self, source: Any, **kwargs: Any) -> None:
+        if isinstance(source, (str, Path)):
+            self.data = Path(source).read_bytes()
+        else:
+            self.data = source.read()
+
+
+class _FakeMediaDownload:
+    def __init__(self, stream: io.BufferedIOBase | io.BytesIO, request: bytes) -> None:
+        self._stream = stream
+        self._data = request
+
+    def next_chunk(self) -> tuple[None, bool]:
+        self._stream.write(self._data)
+        return None, True
+
+
+class _FakeRequest:
+    def __init__(self, fn: Any) -> None:
+        self._fn = fn
+
+    def execute(self) -> Any:
+        return self._fn()
+
+
+class _FakeFilesResource:
+    def __init__(self) -> None:
+        self._next_id = 1
+        self.items: dict[str, dict[str, Any]] = {
+            "root-folder": {"id": "root-folder", "name": "Backups", "mimeType": FOLDER_MIME, "parents": [], "data": b""}
+        }
+
+    def _alloc(self) -> str:
+        val = f"id-{self._next_id}"
+        self._next_id += 1
+        return val
+
+    def get(self, fileId: str, fields: str = "") -> _FakeRequest:
+        def _run() -> dict[str, Any]:
+            if fileId not in self.items:
+                raise KeyError(fileId)
+            item = self.items[fileId]
+            return {"id": item["id"], "name": item["name"], "mimeType": item["mimeType"]}
+
+        return _FakeRequest(_run)
+
+    def list(self, q: str, fields: str = "", pageSize: int = 100, pageToken: str | None = None) -> _FakeRequest:
+        def _run() -> dict[str, Any]:
+            parent_match = re.search(r"'([^']+)' in parents", q)
+            name_match = re.search(r"name = '([^']+)'", q)
+            want_folder = f"mimeType = '{FOLDER_MIME}'" in q
+            not_folder = f"mimeType != '{FOLDER_MIME}'" in q
+
+            results = []
+            for item in self.items.values():
+                if parent_match and parent_match.group(1) not in item["parents"]:
+                    continue
+                if name_match and item["name"] != name_match.group(1):
+                    continue
+                if want_folder and item["mimeType"] != FOLDER_MIME:
+                    continue
+                if not_folder and item["mimeType"] == FOLDER_MIME:
+                    continue
+                results.append({"id": item["id"], "name": item["name"], "mimeType": item["mimeType"]})
+            return {"files": results}
+
+        return _FakeRequest(_run)
+
+    def create(self, body: dict[str, Any], media_body: _FakeMediaUpload | None = None, fields: str = "") -> _FakeRequest:
+        def _run() -> dict[str, Any]:
+            fid = self._alloc()
+            self.items[fid] = {
+                "id": fid,
+                "name": body["name"],
+                "mimeType": body.get("mimeType", "application/octet-stream"),
+                "parents": list(body.get("parents", [])),
+                "data": media_body.data if media_body else b"",
+            }
+            return {"id": fid}
+
+        return _FakeRequest(_run)
+
+    def update(self, fileId: str, media_body: _FakeMediaUpload, fields: str = "") -> _FakeRequest:
+        def _run() -> dict[str, Any]:
+            self.items[fileId]["data"] = media_body.data
+            return {"id": fileId}
+
+        return _FakeRequest(_run)
+
+    def get_media(self, fileId: str) -> bytes:
+        return self.items[fileId]["data"]
+
+    def delete(self, fileId: str) -> _FakeRequest:
+        def _run() -> dict[str, Any]:
+            self.items.pop(fileId, None)
+            return {}
+
+        return _FakeRequest(_run)
+
+
+class _FakeDriveService:
+    def __init__(self) -> None:
+        self._files = _FakeFilesResource()
+
+    def files(self) -> _FakeFilesResource:
+        return self._files
+
+
+class GoogleDriveBackendTests(unittest.TestCase):
+    def test_gdrive_backend_round_trip(self) -> None:
+        backend = GoogleDriveBackend(
+            folder_id="root-folder",
+            service=_FakeDriveService(),
+            media_upload_cls=_FakeMediaUpload,
+            media_bytes_cls=_FakeMediaUpload,
+            media_download_cls=_FakeMediaDownload,
+        )
+        backend.check_connection()
+
+        self.assertFalse(backend.exists("snapshots/s1.json"))
+        backend.put_bytes(b"first", "snapshots/s1.json")
+        backend.put_bytes(b"updated", "snapshots/s1.json")
+        self.assertTrue(backend.exists("snapshots/s1.json"))
+        self.assertEqual(backend.get_bytes("snapshots/s1.json"), b"updated")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "doc.txt"
+            src.write_bytes(b"hello drive")
+            backend.put_file(src, "objects/ab/abcdef")
+
+            dest = Path(tmp) / "restored.txt"
+            backend.get_file("objects/ab/abcdef", dest)
+            self.assertEqual(dest.read_bytes(), b"hello drive")
+
+        self.assertEqual(backend.list_keys("snapshots/"), ["snapshots/s1.json"])
+        self.assertEqual(backend.list_keys(), ["objects/ab/abcdef", "snapshots/s1.json"])
+
+        backend.delete("snapshots/s1.json")
+        self.assertFalse(backend.exists("snapshots/s1.json"))
+
+
+if __name__ == "__main__":
+    unittest.main()
