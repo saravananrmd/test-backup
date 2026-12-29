@@ -1,0 +1,11 @@
+config.toml
+run_*.cmd
+logs/
+credentials/
+*.log
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
