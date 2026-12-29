@@ -1,0 +1,118 @@
+# Automated Backup System
+
+A lightweight Python **web dashboard & CLI** for **incremental, content-addressed backups** supporting:
+
+- **Local web browser UI** (`http://127.0.0.1:8765`) — zero external dependencies, runs offline
+- **Local folders & external drives** (zero third-party dependencies — Python 3.11+ stdlib only)
+- **Cloud storage**: AWS S3 and S3-compatible services (Backblaze B2, Cloudflare R2, MinIO, Wasabi), Google Drive (optional dependencies), and **GitHub Repository** (zero extra dependencies — REST API)
+- **Windows Task Scheduler** integration via `schtasks`
+- **SHA-256 deduplication, snapshot manifests, restore with checksum verification, and integrity checks**
+
+## How Incremental Backups Work
+
+Each backup target stores a self-contained repository:
+
+```text
+<target>/
+  objects/
+    ab/
+      abcdef0123...    # Raw file content stored once by SHA-256 digest
+  snapshots/
+    2026-12-22T02-00-00Z_a1b2c3d4.json   # Point-in-time manifest
+  latest.json          # Pointer to most recent snapshot
+```
+
+- **Fast change detection**: If a file's size and modification time match the previous snapshot, its SHA-256 is reused without re-reading the file (override with `--force-hash`).
+- **Deduplication**: Identical content (even renamed, moved, or duplicated across folders) is stored only once per target.
+- **Atomic local writes**: Objects and manifests are written to a temporary file and atomically replaced so crashes never corrupt existing data.
+- **Multi-target isolation**: If one target is unavailable (e.g., an external drive is unplugged), remaining targets still complete.
+
+## Web Browser UI (Recommended)
+
+Launch the dashboard in your browser:
+
+```powershell
+py -3 backup.py web --config config.toml
+```
+
+Or double-click `start_web_ui.cmd` in Windows Explorer.
+
+Options:
+- `--host 127.0.0.1` (default, local-only)
+- `--port 8765`
+- `--no-browser` (do not auto-open a browser tab)
+
+From the browser page you can run backups/dry-runs with live output, inspect sources and targets, browse/verify/restore snapshots, manage Windows Task Scheduler jobs, edit and validate `config.toml`, and view logs.
+
+## Quick Start (CLI)
+
+1. **Create your config**:
+   ```powershell
+   Copy-Item config.example.toml config.toml
+   ```
+   Edit `config.toml` with your `[[sources]]` and `[[targets]]`.
+
+2. **Optional — install cloud dependencies** (only needed for `s3` or `gdrive` targets):
+   ```powershell
+   py -3 -m pip install -r requirements-cloud.txt
+   ```
+
+3. **Preview what would be backed up (dry run)**:
+   ```powershell
+   py -3 backup.py backup --config config.toml --dry-run
+   ```
+
+4. **Run a backup**:
+   ```powershell
+   py -3 backup.py backup --config config.toml
+   ```
+
+> **Note:** On Windows systems where `python` points to the Microsoft Store alias, use `py -3`. You can also install the package in editable mode with `py -3 -m pip install -e .` to get the `backup-system` command.
+
+## CLI Reference
+
+| Command | Purpose |
+| --- | --- |
+| `web [--host 127.0.0.1] [--port 8765] [--no-browser]` | Launch the local web browser dashboard |
+| `backup [--target NAME] [--dry-run] [--force-hash]` | Run incremental backup against enabled (or selected) targets |
+| `status [--target NAME]` | Check source paths, target connectivity, and latest snapshot |
+| `snapshots [--target NAME]` | List available snapshots newest-first |
+| `restore --dest DIR [--target NAME] [--snapshot ID\|latest] [--path PREFIX] [--overwrite]` | Restore files and verify every restored file's SHA-256 |
+| `verify [--target NAME] [--snapshot ID\|latest] [--deep]` | Check that snapshot objects exist (`--deep` also verifies SHA-256) |
+| `schedule install [--dry-run] [--frequency daily\|weekly\|hourly\|onlogon] [--time HH:MM]` | Create/update the Windows Scheduled Task |
+| `schedule status` | Inspect the Windows Scheduled Task status |
+| `schedule run` | Trigger the scheduled backup immediately |
+| `schedule remove [--keep-script]` | Remove the scheduled task and its generated `.cmd` launcher |
+
+Exit codes: `0` = success, `1` = fatal error, `2` = completed with warnings (e.g., skipped locked file).
+
+## Windows Task Scheduler
+
+Preview the generated `.cmd` runner script and exact `schtasks` command without modifying your system:
+
+```powershell
+py -3 backup.py schedule install --config config.toml --dry-run
+```
+
+Register the daily scheduled task:
+
+```powershell
+py -3 backup.py schedule install --config config.toml
+```
+
+The generated `run_<task_name>.cmd` wrapper invokes the exact Python interpreter (`sys.executable`) and quotes all paths properly, so spaces in directory names work reliably.
+
+## Cloud Target Credentials
+
+Never hardcode secrets in `config.toml`:
+
+- **AWS S3**: Set `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, configure `~/.aws/credentials`, or specify `profile`.
+- **Backblaze B2 / R2 / MinIO**: Set `endpoint_url`, `region`, and point `access_key_env` / `secret_key_env` to environment variable names (e.g. `B2_KEY_ID`, `B2_APPLICATION_KEY`).
+- **Google Drive**: Use either `service_account_file` (share the target folder with the service account email) or OAuth `client_secrets_file` + `token_file`.
+
+## Running Tests
+
+```powershell
+$env:PYTHONPATH = "src"
+py -3 -m unittest discover -s tests -v
+```
