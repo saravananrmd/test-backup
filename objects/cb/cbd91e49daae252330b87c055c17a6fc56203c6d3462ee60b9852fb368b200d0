@@ -1,0 +1,246 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from backup_system.config import ConfigError, load_config
+
+
+class ConfigTests(unittest.TestCase):
+    def _write_toml(self, directory: Path, content: str) -> Path:
+        cfg_path = directory / "config.toml"
+        cfg_path.write_text(content, encoding="utf-8")
+        return cfg_path
+
+    def test_valid_config_loads_and_resolves_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = self._write_toml(
+                root,
+                """
+exclude = ["*.tmp", "__pycache__"]
+
+[[sources]]
+name = "docs"
+path = "./source_docs"
+exclude = ["drafts/"]
+
+[[targets]]
+name = "external"
+type = "local"
+path = "./backups"
+
+[[targets]]
+name = "b2"
+type = "s3"
+enabled = false
+bucket = "my-backup-bucket"
+endpoint_url = "https://s3.us-west-004.backblazeb2.com"
+region = "us-west-004"
+
+[logging]
+level = "DEBUG"
+file = "./logs/backup.log"
+
+[schedule]
+task_name = "NightlyBackup"
+frequency = "daily"
+time = "03:30"
+""",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.sources[0].name, "docs")
+            self.assertEqual(cfg.sources[0].path, (root / "source_docs").resolve())
+            self.assertEqual(cfg.exclude, ("*.tmp", "__pycache__"))
+            self.assertEqual(len(cfg.get_targets()), 1)
+            self.assertEqual(len(cfg.get_targets(include_disabled=True)), 2)
+            self.assertEqual(cfg.logging.file, (root / "logs/backup.log").resolve())
+            self.assertEqual(cfg.schedule.task_name, "NightlyBackup")
+            self.assertEqual(cfg.schedule.time, "03:30")
+
+    def test_rejects_local_target_inside_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = self._write_toml(
+                root,
+                """
+[[sources]]
+name = "work"
+path = "./work"
+
+[[targets]]
+name = "bad_local"
+type = "local"
+path = "./work/backups"
+""",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(cfg_path)
+
+    def test_rejects_source_inside_local_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = self._write_toml(
+                root,
+                """
+[[sources]]
+name = "work"
+path = "./backups/work"
+
+[[targets]]
+name = "bad_local"
+type = "local"
+path = "./backups"
+""",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(cfg_path)
+
+    def test_rejects_duplicate_source_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = self._write_toml(
+                root,
+                """
+[[sources]]
+name = "docs"
+path = "./a"
+
+[[sources]]
+name = "docs"
+path = "./b"
+
+[[targets]]
+name = "local"
+type = "local"
+path = "./backup"
+""",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(cfg_path)
+
+    def test_validates_gdrive_requires_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = self._write_toml(
+                root,
+                """
+[[sources]]
+path = "./src"
+
+[[targets]]
+name = "gd"
+type = "gdrive"
+folder_id = "123abc"
+""",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(cfg_path)
+
+    def test_gdrive_extracts_folder_id_from_url_and_defaults_token_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = self._write_toml(
+                root,
+                """
+[[sources]]
+path = "./src"
+
+[[targets]]
+name = "my_drive"
+type = "gdrive"
+folder_id = "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp?usp=sharing"
+client_secrets_file = "./credentials/client_secret.json"
+""",
+            )
+            cfg = load_config(cfg_path)
+            opts = cfg.targets[0].options
+            self.assertEqual(opts["folder_id"], "1AbCdEfGhIjKlMnOp")
+            self.assertTrue(opts["token_file"].endswith("gdrive_token_my_drive.json"))
+
+    def test_github_extracts_repo_from_url_and_defaults_token_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = self._write_toml(
+                root,
+                """
+[[sources]]
+path = "./src"
+
+[[targets]]
+name = "gh_backup"
+type = "github"
+repo = "https://github.com/alice/my-backups.git"
+""",
+            )
+            cfg = load_config(cfg_path)
+            opts = cfg.targets[0].options
+            self.assertEqual(opts["repo"], "alice/my-backups")
+            self.assertEqual(opts["branch"], "main")
+            self.assertTrue(opts["token_file"].endswith("github_token_gh_backup.txt"))
+
+    def test_backup_compression_options_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = self._write_toml(
+                root,
+                """
+[[sources]]
+path = "./src"
+
+[[targets]]
+name = "local"
+type = "local"
+path = "./backup"
+
+[backup]
+compression = true
+compression_level = 9
+""",
+            )
+            cfg = load_config(cfg_path)
+            self.assertTrue(cfg.backup.compression)
+            self.assertEqual(cfg.backup.compression_level, 9)
+
+            bad_path = self._write_toml(
+                root,
+                """
+[[sources]]
+path = "./src"
+
+[[targets]]
+name = "local"
+type = "local"
+path = "./backup"
+
+[backup]
+compression = true
+compression_level = 15
+""",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(bad_path)
+
+    def test_rejects_unknown_target_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = self._write_toml(
+                root,
+                """
+[[sources]]
+path = "./src"
+
+[[targets]]
+name = "local"
+type = "local"
+path = "./backup"
+""",
+            )
+            cfg = load_config(cfg_path)
+            with self.assertRaises(ConfigError):
+                cfg.get_targets(["nonexistent"])
+
+
+if __name__ == "__main__":
+    unittest.main()
