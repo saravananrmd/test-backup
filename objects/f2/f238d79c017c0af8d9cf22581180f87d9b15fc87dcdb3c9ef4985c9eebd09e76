@@ -1,0 +1,320 @@
+"""Configuration loading and validation using Python's stdlib `tomllib`."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+SUPPORTED_TARGET_TYPES = frozenset({"local", "s3", "gdrive", "github"})
+SUPPORTED_FREQUENCIES = frozenset({"hourly", "daily", "weekly", "onlogon"})
+
+
+class ConfigError(ValueError):
+    """Raised when the configuration file is missing or invalid."""
+
+
+@dataclass(frozen=True)
+class SourceConfig:
+    """A single local directory to back up."""
+
+    name: str
+    path: Path
+    exclude: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TargetConfig:
+    """Configuration for a backup destination backend."""
+
+    name: str
+    type: str
+    options: dict[str, Any] = field(default_factory=dict)
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
+class LoggingConfig:
+    """Logging configuration."""
+
+    level: str = "INFO"
+    file: Path | None = None
+    max_bytes: int = 5 * 1024 * 1024
+    backup_count: int = 5
+
+
+@dataclass(frozen=True)
+class ScheduleConfig:
+    """Default Windows Task Scheduler configuration."""
+
+    task_name: str = "AutomatedBackupSystem"
+    frequency: str = "daily"
+    time: str = "02:00"
+    day_of_week: str = "SUN"
+    interval_hours: int = 1
+    run_highest: bool = False
+
+
+@dataclass(frozen=True)
+class BackupConfig:
+    """Backup engine behavior options."""
+
+    compression: bool = False
+    compression_level: int = 6
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Top-level validated application configuration."""
+
+    config_path: Path
+    sources: tuple[SourceConfig, ...]
+    targets: tuple[TargetConfig, ...]
+    exclude: tuple[str, ...] = ()
+    backup: BackupConfig = field(default_factory=BackupConfig)
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
+    schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
+
+    def get_targets(self, names: list[str] | None = None, include_disabled: bool = False) -> list[TargetConfig]:
+        """Return matching targets, preserving configuration order."""
+        if names:
+            wanted = set(names)
+            found = [t for t in self.targets if t.name in wanted]
+            missing = wanted - {t.name for t in found}
+            if missing:
+                raise ConfigError(f"Unknown target(s): {', '.join(sorted(missing))}")
+            return found
+        if include_disabled:
+            return list(self.targets)
+        return [t for t in self.targets if t.enabled]
+
+
+def extract_gdrive_folder_id(raw: str) -> str:
+    """Accept either a bare Drive folder ID or a full Google Drive folder URL."""
+    value = raw.strip()
+    match = re.search(r"/folders/([A-Za-z0-9_-]+)", value)
+    if match:
+        return match.group(1)
+    match = re.search(r"[?&]id=([A-Za-z0-9_-]+)", value)
+    if match:
+        return match.group(1)
+    return value
+
+
+def extract_github_repo(raw: str) -> str:
+    """Accept either ``owner/repo`` or a full GitHub repository URL."""
+    value = raw.strip()
+    match = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", value, re.IGNORECASE)
+    if match:
+        return match.group(1)
+    return value.strip("/").removesuffix(".git")
+
+
+def _sanitize_name(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw.strip()).strip("._-")
+    return cleaned or "source"
+
+
+def _resolve_path(raw: str, base_dir: Path) -> Path:
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return path.resolve()
+
+
+def _is_relative_to(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_target(item: dict[str, Any], index: int, base_dir: Path, sources: list[SourceConfig]) -> TargetConfig:
+    if not isinstance(item, dict):
+        raise ConfigError(f"Target #{index + 1} must be a table.")
+
+    name = str(item.get("name", "")).strip()
+    if not name:
+        raise ConfigError(f"Target #{index + 1} is missing a non-empty 'name'.")
+
+    target_type = str(item.get("type", "")).strip().lower()
+    if target_type not in SUPPORTED_TARGET_TYPES:
+        allowed = ", ".join(sorted(SUPPORTED_TARGET_TYPES))
+        raise ConfigError(f"Target '{name}' has unsupported type '{target_type}'. Expected one of: {allowed}.")
+
+    enabled = bool(item.get("enabled", True))
+    options = {k: v for k, v in item.items() if k not in {"name", "type", "enabled"}}
+
+    if target_type == "local":
+        raw_path = options.get("path")
+        if not raw_path or not isinstance(raw_path, str):
+            raise ConfigError(f"Local target '{name}' requires a string 'path'.")
+        resolved_target = _resolve_path(raw_path, base_dir)
+        options["path"] = str(resolved_target)
+
+        if enabled:
+            for src in sources:
+                if _is_relative_to(resolved_target, src.path):
+                    raise ConfigError(
+                        f"Local target '{name}' ({resolved_target}) cannot be inside source '{src.name}' ({src.path})."
+                    )
+                if _is_relative_to(src.path, resolved_target):
+                    raise ConfigError(
+                        f"Source '{src.name}' ({src.path}) cannot be inside local target '{name}' ({resolved_target})."
+                    )
+
+    elif target_type == "s3":
+        bucket = options.get("bucket")
+        if not bucket or not isinstance(bucket, str):
+            raise ConfigError(f"S3 target '{name}' requires a non-empty string 'bucket'.")
+
+    elif target_type == "gdrive":
+        raw_folder = options.get("folder_id")
+        if not raw_folder or not isinstance(raw_folder, str):
+            raise ConfigError(f"Google Drive target '{name}' requires a non-empty string 'folder_id' (or folder URL).")
+        options["folder_id"] = extract_gdrive_folder_id(raw_folder)
+        has_sa = bool(options.get("service_account_file"))
+        has_oauth = bool(options.get("client_secrets_file") or options.get("token_file"))
+        if not (has_sa or has_oauth):
+            raise ConfigError(
+                f"Google Drive target '{name}' requires either 'service_account_file' "
+                "or OAuth 'client_secrets_file' / 'token_file'."
+            )
+        if not has_sa and options.get("client_secrets_file") and not options.get("token_file"):
+            options["token_file"] = f"./credentials/gdrive_token_{_sanitize_name(name)}.json"
+        for key in ("service_account_file", "client_secrets_file", "token_file"):
+            if key in options and options[key]:
+                options[key] = str(_resolve_path(str(options[key]), base_dir))
+
+    elif target_type == "github":
+        raw_repo = options.get("repo")
+        if not raw_repo or not isinstance(raw_repo, str):
+            raise ConfigError(f"GitHub target '{name}' requires a non-empty 'repo' ('owner/repo' or GitHub URL).")
+        slug = extract_github_repo(raw_repo)
+        if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", slug):
+            raise ConfigError(f"GitHub target '{name}' has invalid repo '{raw_repo}'. Use 'owner/repo' or a GitHub URL.")
+        options["repo"] = slug
+        options["branch"] = str(options.get("branch") or "main").strip() or "main"
+        if not options.get("token_env") and not options.get("token_file"):
+            options["token_file"] = f"./credentials/github_token_{_sanitize_name(name)}.txt"
+        if options.get("token_file"):
+            options["token_file"] = str(_resolve_path(str(options["token_file"]), base_dir))
+
+    return TargetConfig(name=name, type=target_type, options=options, enabled=enabled)
+
+
+def load_config(path: str | Path) -> AppConfig:
+    """Load and validate a TOML configuration file."""
+    config_path = Path(path).expanduser().resolve()
+    if not config_path.is_file():
+        raise ConfigError(f"Configuration file not found: {config_path}")
+
+    try:
+        with config_path.open("rb") as fh:
+            raw = tomllib.load(fh)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Invalid TOML in {config_path}: {exc}") from exc
+
+    base_dir = config_path.parent
+
+    # Global excludes
+    raw_exclude = raw.get("exclude", [])
+    if not isinstance(raw_exclude, list) or not all(isinstance(p, str) for p in raw_exclude):
+        raise ConfigError("'exclude' must be a list of strings.")
+    global_exclude = tuple(raw_exclude)
+
+    # Sources
+    raw_sources = raw.get("sources")
+    if not isinstance(raw_sources, list) or not raw_sources:
+        raise ConfigError("Config must define at least one [[sources]] entry.")
+
+    sources: list[SourceConfig] = []
+    seen_source_names: set[str] = set()
+    for idx, item in enumerate(raw_sources):
+        if not isinstance(item, dict):
+            raise ConfigError(f"Source #{idx + 1} must be a table.")
+        raw_path = item.get("path")
+        if not raw_path or not isinstance(raw_path, str):
+            raise ConfigError(f"Source #{idx + 1} requires a string 'path'.")
+        resolved = _resolve_path(raw_path, base_dir)
+        name = str(item.get("name", "")).strip() or _sanitize_name(resolved.name)
+        if "/" in name or "\\" in name:
+            raise ConfigError(f"Source name '{name}' cannot contain path separators.")
+        if name in seen_source_names:
+            raise ConfigError(f"Duplicate source name '{name}'. Set unique 'name' values on [[sources]].")
+        seen_source_names.add(name)
+
+        src_exclude = item.get("exclude", [])
+        if not isinstance(src_exclude, list) or not all(isinstance(p, str) for p in src_exclude):
+            raise ConfigError(f"Source '{name}' field 'exclude' must be a list of strings.")
+        sources.append(SourceConfig(name=name, path=resolved, exclude=tuple(src_exclude)))
+
+    # Targets
+    raw_targets = raw.get("targets")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise ConfigError("Config must define at least one [[targets]] entry.")
+
+    targets: list[TargetConfig] = []
+    seen_target_names: set[str] = set()
+    for idx, item in enumerate(raw_targets):
+        target = _validate_target(item, idx, base_dir, sources)
+        if target.name in seen_target_names:
+            raise ConfigError(f"Duplicate target name '{target.name}'.")
+        seen_target_names.add(target.name)
+        targets.append(target)
+
+    # Backup options
+    raw_backup = raw.get("backup", {})
+    if not isinstance(raw_backup, dict):
+        raise ConfigError("[backup] must be a table.")
+    comp_level = int(raw_backup.get("compression_level", 6))
+    if not (1 <= comp_level <= 9):
+        raise ConfigError("backup.compression_level must be between 1 and 9.")
+    backup_cfg = BackupConfig(
+        compression=bool(raw_backup.get("compression", False)),
+        compression_level=comp_level,
+    )
+
+    # Logging
+    raw_log = raw.get("logging", {})
+    if not isinstance(raw_log, dict):
+        raise ConfigError("[logging] must be a table.")
+    log_file: Path | None = None
+    if raw_log.get("file"):
+        log_file = _resolve_path(str(raw_log["file"]), base_dir)
+    logging_cfg = LoggingConfig(
+        level=str(raw_log.get("level", "INFO")).upper(),
+        file=log_file,
+        max_bytes=int(raw_log.get("max_bytes", 5 * 1024 * 1024)),
+        backup_count=int(raw_log.get("backup_count", 5)),
+    )
+
+    # Schedule
+    raw_sched = raw.get("schedule", {})
+    if not isinstance(raw_sched, dict):
+        raise ConfigError("[schedule] must be a table.")
+    freq = str(raw_sched.get("frequency", "daily")).lower()
+    if freq not in SUPPORTED_FREQUENCIES:
+        allowed = ", ".join(sorted(SUPPORTED_FREQUENCIES))
+        raise ConfigError(f"Unsupported schedule frequency '{freq}'. Expected one of: {allowed}.")
+    schedule_cfg = ScheduleConfig(
+        task_name=str(raw_sched.get("task_name", "AutomatedBackupSystem")).strip() or "AutomatedBackupSystem",
+        frequency=freq,
+        time=str(raw_sched.get("time", "02:00")).strip(),
+        day_of_week=str(raw_sched.get("day_of_week", "SUN")).strip().upper(),
+        interval_hours=int(raw_sched.get("interval_hours", 1)),
+        run_highest=bool(raw_sched.get("run_highest", False)),
+    )
+
+    return AppConfig(
+        config_path=config_path,
+        sources=tuple(sources),
+        targets=tuple(targets),
+        exclude=global_exclude,
+        backup=backup_cfg,
+        logging=logging_cfg,
+        schedule=schedule_cfg,
+    )
