@@ -1,0 +1,157 @@
+"""S3-compatible storage backend (AWS S3, Backblaze B2, Cloudflare R2, MinIO)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from .base import StorageBackend, StorageError, normalize_key
+
+
+def _import_boto3() -> tuple[Any, Any]:
+    try:
+        import boto3
+        from botocore.exceptions import ClientError
+    except ImportError as exc:
+        raise StorageError(
+            "S3 backend requires 'boto3'. Install optional cloud dependencies with: "
+            "pip install -r requirements-cloud.txt"
+        ) from exc
+    return boto3, ClientError
+
+
+class S3Backend(StorageBackend):
+    """Stores objects and manifests in any S3-compatible bucket."""
+
+    def __init__(
+        self,
+        bucket: str,
+        *,
+        prefix: str = "",
+        region_name: str | None = None,
+        endpoint_url: str | None = None,
+        profile_name: str | None = None,
+        access_key_env: str | None = None,
+        secret_key_env: str | None = None,
+        client: Any = None,
+    ) -> None:
+        self.bucket = bucket
+        self.prefix = normalize_key(prefix) if prefix else ""
+        self._client = client
+        self._client_error_cls: type[Exception] | None = None
+
+        if client is None:
+            boto3, client_error_cls = _import_boto3()
+            self._client_error_cls = client_error_cls
+            session_kwargs: dict[str, Any] = {}
+            if profile_name:
+                session_kwargs["profile_name"] = profile_name
+            session = boto3.Session(**session_kwargs)
+
+            client_kwargs: dict[str, Any] = {}
+            if region_name:
+                client_kwargs["region_name"] = region_name
+            if endpoint_url:
+                client_kwargs["endpoint_url"] = endpoint_url
+
+            if access_key_env or secret_key_env:
+                access_key = os.environ.get(access_key_env or "")
+                secret_key = os.environ.get(secret_key_env or "")
+                if not access_key or not secret_key:
+                    raise StorageError(
+                        f"Missing environment credentials: {access_key_env!r} and/or {secret_key_env!r}."
+                    )
+                client_kwargs["aws_access_key_id"] = access_key
+                client_kwargs["aws_secret_access_key"] = secret_key
+
+            self._client = session.client("s3", **client_kwargs)
+
+    def _full_key(self, key: str) -> str:
+        norm = normalize_key(key)
+        return f"{self.prefix}/{norm}" if self.prefix else norm
+
+    def _strip_prefix(self, full_key: str) -> str:
+        if self.prefix and full_key.startswith(self.prefix + "/"):
+            return full_key[len(self.prefix) + 1 :]
+        return full_key
+
+    def _is_not_found(self, exc: Exception) -> bool:
+        response = getattr(exc, "response", None)
+        if not isinstance(response, dict):
+            return False
+        code = str(response.get("Error", {}).get("Code", ""))
+        return code in {"404", "NoSuchKey", "NotFound"}
+
+    def check_connection(self) -> None:
+        try:
+            self._client.head_bucket(Bucket=self.bucket)
+        except Exception as exc:
+            raise StorageError(f"Cannot access S3 bucket '{self.bucket}': {exc}") from exc
+
+    def exists(self, key: str) -> bool:
+        full_key = self._full_key(key)
+        try:
+            self._client.head_object(Bucket=self.bucket, Key=full_key)
+            return True
+        except Exception as exc:
+            if self._is_not_found(exc):
+                return False
+            raise StorageError(f"Failed to check S3 object '{full_key}': {exc}") from exc
+
+    def put_file(self, local_path: Path, key: str) -> None:
+        full_key = self._full_key(key)
+        try:
+            self._client.upload_file(str(local_path), self.bucket, full_key)
+        except Exception as exc:
+            raise StorageError(f"Failed to upload '{local_path}' to s3://{self.bucket}/{full_key}: {exc}") from exc
+
+    def put_bytes(self, data: bytes, key: str) -> None:
+        full_key = self._full_key(key)
+        try:
+            self._client.put_object(Bucket=self.bucket, Key=full_key, Body=data)
+        except Exception as exc:
+            raise StorageError(f"Failed to upload bytes to s3://{self.bucket}/{full_key}: {exc}") from exc
+
+    def get_bytes(self, key: str) -> bytes:
+        full_key = self._full_key(key)
+        try:
+            response = self._client.get_object(Bucket=self.bucket, Key=full_key)
+            return bytes(response["Body"].read())
+        except Exception as exc:
+            raise StorageError(f"Failed to read s3://{self.bucket}/{full_key}: {exc}") from exc
+
+    def get_file(self, key: str, local_path: Path) -> None:
+        full_key = self._full_key(key)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._client.download_file(self.bucket, full_key, str(local_path))
+        except Exception as exc:
+            raise StorageError(f"Failed to download s3://{self.bucket}/{full_key}: {exc}") from exc
+
+    def list_keys(self, prefix: str = "") -> list[str]:
+        norm_prefix = normalize_key(prefix) if prefix else ""
+        full_prefix = f"{self.prefix}/{norm_prefix}" if self.prefix and norm_prefix else (self.prefix or norm_prefix)
+        keys: list[str] = []
+        token: str | None = None
+        try:
+            while True:
+                kwargs: dict[str, Any] = {"Bucket": self.bucket, "Prefix": full_prefix}
+                if token:
+                    kwargs["ContinuationToken"] = token
+                response = self._client.list_objects_v2(**kwargs)
+                for item in response.get("Contents", []):
+                    keys.append(self._strip_prefix(str(item["Key"])))
+                if not response.get("IsTruncated"):
+                    break
+                token = response.get("NextContinuationToken")
+        except Exception as exc:
+            raise StorageError(f"Failed to list s3://{self.bucket}/{full_prefix}: {exc}") from exc
+        return sorted(keys)
+
+    def delete(self, key: str) -> None:
+        full_key = self._full_key(key)
+        try:
+            self._client.delete_object(Bucket=self.bucket, Key=full_key)
+        except Exception as exc:
+            raise StorageError(f"Failed to delete s3://{self.bucket}/{full_key}: {exc}") from exc
