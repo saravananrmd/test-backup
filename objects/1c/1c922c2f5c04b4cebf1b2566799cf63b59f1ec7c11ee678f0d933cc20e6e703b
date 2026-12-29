@@ -1,0 +1,433 @@
+"""Google Drive API v3 storage backend (optional dependency)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from .base import StorageBackend, StorageError, normalize_key
+
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+FOLDER_MIME = "application/vnd.google-apps.folder"
+
+
+def google_libs_installed() -> bool:
+    """Return True if optional Google Drive API libraries are importable."""
+    try:
+        import google.auth.transport.requests  # noqa: F401
+        import google.oauth2.credentials  # noqa: F401
+        import google.oauth2.service_account  # noqa: F401
+        import google_auth_oauthlib.flow  # noqa: F401
+        import googleapiclient.discovery  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def get_gdrive_auth_status(
+    *,
+    service_account_file: str | None = None,
+    client_secrets_file: str | None = None,
+    token_file: str | None = None,
+) -> dict[str, Any]:
+    """Inspect Google Drive authentication readiness without opening a browser."""
+    libs_ok = google_libs_installed()
+    sa_path = Path(service_account_file) if service_account_file else None
+    cs_path = Path(client_secrets_file) if client_secrets_file else None
+    tok_path = Path(token_file) if token_file else None
+
+    if sa_path:
+        sa_exists = sa_path.is_file()
+        email: str | None = None
+        if sa_exists:
+            try:
+                data = json.loads(sa_path.read_text(encoding="utf-8"))
+                email = data.get("client_email")
+            except Exception:
+                pass
+        if not libs_ok:
+            msg = "Google Drive Python libraries are not installed. Run: py -3 -m pip install -r requirements-cloud.txt"
+        elif not sa_exists:
+            msg = f"Service account JSON not found: {sa_path}"
+        else:
+            msg = f"Service account ready ({email or sa_path.name}). Make sure the Drive folder is shared with it."
+        return {
+            "libs_installed": libs_ok,
+            "mode": "service_account",
+            "credentials_file_exists": sa_exists,
+            "token_exists": False,
+            "signed_in": bool(libs_ok and sa_exists),
+            "account_email": email,
+            "message": msg,
+        }
+
+    if cs_path or tok_path:
+        cs_exists = bool(cs_path and cs_path.is_file())
+        tok_exists = bool(tok_path and tok_path.is_file())
+        signed_in = False
+        msg = ""
+        if not libs_ok:
+            msg = "Google Drive Python libraries are not installed. Run: py -3 -m pip install -r requirements-cloud.txt"
+        elif tok_exists and tok_path is not None:
+            try:
+                tok_data = json.loads(tok_path.read_text(encoding="utf-8"))
+                signed_in = bool(tok_data.get("refresh_token") or tok_data.get("token"))
+                msg = "Signed in with Google OAuth token." if signed_in else "Token file is incomplete; sign in again."
+            except Exception as exc:
+                msg = f"Token file could not be read: {exc}"
+        elif not cs_exists:
+            msg = "Select your Google OAuth client_secret.json file to enable Sign in with Google."
+        else:
+            msg = "Ready to sign in. Click \"Sign in with Google\" to open the Google login page."
+
+        return {
+            "libs_installed": libs_ok,
+            "mode": "oauth",
+            "credentials_file_exists": cs_exists,
+            "token_exists": tok_exists,
+            "signed_in": bool(libs_ok and signed_in),
+            "account_email": None,
+            "token_file": str(tok_path) if tok_path else None,
+            "message": msg,
+        }
+
+    return {
+        "libs_installed": libs_ok,
+        "mode": "unconfigured",
+        "credentials_file_exists": False,
+        "token_exists": False,
+        "signed_in": False,
+        "account_email": None,
+        "message": (
+            "Choose OAuth client_secret.json (for personal Google Drive) or a Service Account JSON file."
+            if libs_ok
+            else "Google Drive Python libraries are not installed. Run: py -3 -m pip install -r requirements-cloud.txt"
+        ),
+    }
+
+
+def run_gdrive_oauth_login(
+    client_secrets_file: str,
+    token_file: str,
+    *,
+    open_browser: bool = True,
+) -> Path:
+    """Launch the Google OAuth browser sign-in flow and save the refreshable token."""
+    libs = _import_google_libs()
+    cs_path = Path(client_secrets_file).expanduser().resolve()
+    if not cs_path.is_file():
+        raise StorageError(f"OAuth client secrets JSON not found: {cs_path}")
+
+    tok_path = Path(token_file).expanduser().resolve()
+    flow = libs["InstalledAppFlow"].from_client_secrets_file(str(cs_path), DRIVE_SCOPES)
+    creds = flow.run_local_server(port=0, open_browser=open_browser, timeout_seconds=180)
+
+    tok_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tok_tmp_", dir=tok_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(creds.to_json())
+        os.replace(tmp_path, tok_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tok_path
+
+
+def _escape_query_value(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _import_google_libs() -> dict[str, Any]:
+    try:
+        from google.auth.transport.requests import Request
+        from google.oauth2 import service_account
+        from google.oauth2.credentials import Credentials
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        from googleapiclient.discovery import build
+        from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload, MediaIoBaseUpload
+    except ImportError as exc:
+        raise StorageError(
+            "Google Drive backend requires Google API libraries. Install them with: "
+            "pip install -r requirements-cloud.txt"
+        ) from exc
+    return {
+        "Request": Request,
+        "service_account": service_account,
+        "Credentials": Credentials,
+        "InstalledAppFlow": InstalledAppFlow,
+        "build": build,
+        "MediaFileUpload": MediaFileUpload,
+        "MediaIoBaseDownload": MediaIoBaseDownload,
+        "MediaIoBaseUpload": MediaIoBaseUpload,
+    }
+
+
+def _build_drive_service(
+    *,
+    service_account_file: str | None = None,
+    client_secrets_file: str | None = None,
+    token_file: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    libs = _import_google_libs()
+    if service_account_file:
+        creds = libs["service_account"].Credentials.from_service_account_file(
+            service_account_file,
+            scopes=DRIVE_SCOPES,
+        )
+    else:
+        creds = None
+        tok_path = Path(token_file) if token_file else None
+        if tok_path and tok_path.is_file():
+            creds = libs["Credentials"].from_authorized_user_file(str(tok_path), DRIVE_SCOPES)
+        if not creds or not creds.valid:
+            if creds and creds.expired and creds.refresh_token:
+                creds.refresh(libs["Request"]())
+            else:
+                if not client_secrets_file:
+                    raise StorageError(
+                        "Google Drive OAuth requires 'client_secrets_file' to generate a new token."
+                    )
+                flow = libs["InstalledAppFlow"].from_client_secrets_file(client_secrets_file, DRIVE_SCOPES)
+                creds = flow.run_local_server(port=0)
+            if tok_path:
+                tok_path.parent.mkdir(parents=True, exist_ok=True)
+                tok_path.write_text(creds.to_json(), encoding="utf-8")
+
+    service = libs["build"]("drive", "v3", credentials=creds, cache_discovery=False)
+    return service, libs
+
+
+class GoogleDriveBackend(StorageBackend):
+    """Stores objects and manifests inside a target Google Drive folder."""
+
+    def __init__(
+        self,
+        folder_id: str,
+        *,
+        service_account_file: str | None = None,
+        client_secrets_file: str | None = None,
+        token_file: str | None = None,
+        service: Any = None,
+        media_upload_cls: Any = None,
+        media_bytes_cls: Any = None,
+        media_download_cls: Any = None,
+    ) -> None:
+        self.root_folder_id = folder_id
+        self._folder_cache: dict[tuple[str, str], str] = {}
+
+        if service is not None:
+            self._service = service
+            self._media_file_upload = media_upload_cls
+            self._media_bytes_upload = media_bytes_cls
+            self._media_download = media_download_cls
+        else:
+            svc, libs = _build_drive_service(
+                service_account_file=service_account_file,
+                client_secrets_file=client_secrets_file,
+                token_file=token_file,
+            )
+            self._service = svc
+            self._media_file_upload = libs["MediaFileUpload"]
+            self._media_bytes_upload = libs["MediaIoBaseUpload"]
+            self._media_download = libs["MediaIoBaseDownload"]
+
+    def _find_child(self, parent_id: str, name: str, *, is_folder: bool | None = None) -> str | None:
+        query_parts = [
+            f"'{_escape_query_value(parent_id)}' in parents",
+            f"name = '{_escape_query_value(name)}'",
+            "trashed = false",
+        ]
+        if is_folder is True:
+            query_parts.append(f"mimeType = '{FOLDER_MIME}'")
+        elif is_folder is False:
+            query_parts.append(f"mimeType != '{FOLDER_MIME}'")
+
+        response = (
+            self._service.files()
+            .list(
+                q=" and ".join(query_parts),
+                fields="files(id, name)",
+                pageSize=2,
+            )
+            .execute()
+        )
+        files = response.get("files", [])
+        return str(files[0]["id"]) if files else None
+
+    def _ensure_folder(self, parent_id: str, name: str) -> str:
+        cache_key = (parent_id, name)
+        if cache_key in self._folder_cache:
+            return self._folder_cache[cache_key]
+        existing = self._find_child(parent_id, name, is_folder=True)
+        if existing:
+            self._folder_cache[cache_key] = existing
+            return existing
+        meta = {"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]}
+        created = self._service.files().create(body=meta, fields="id").execute()
+        folder_id = str(created["id"])
+        self._folder_cache[cache_key] = folder_id
+        return folder_id
+
+    def _resolve_parent_and_name(self, key: str, *, create_folders: bool) -> tuple[str | None, str]:
+        parts = normalize_key(key).split("/")
+        parent_id = self.root_folder_id
+        for part in parts[:-1]:
+            if create_folders:
+                parent_id = self._ensure_folder(parent_id, part)
+            else:
+                cache_key = (parent_id, part)
+                child = self._folder_cache.get(cache_key) or self._find_child(parent_id, part, is_folder=True)
+                if not child:
+                    return None, parts[-1]
+                self._folder_cache[cache_key] = child
+                parent_id = child
+        return parent_id, parts[-1]
+
+    def _find_file_id(self, key: str) -> str | None:
+        parent_id, name = self._resolve_parent_and_name(key, create_folders=False)
+        if parent_id is None:
+            return None
+        return self._find_child(parent_id, name, is_folder=False)
+
+    def check_connection(self) -> None:
+        try:
+            meta = self._service.files().get(fileId=self.root_folder_id, fields="id, name, mimeType").execute()
+            if meta.get("mimeType") != FOLDER_MIME:
+                raise StorageError(f"Google Drive ID '{self.root_folder_id}' is not a folder.")
+        except StorageError:
+            raise
+        except Exception as exc:
+            raise StorageError(f"Cannot access Google Drive folder '{self.root_folder_id}': {exc}") from exc
+
+    def get_folder_info(self) -> dict[str, Any]:
+        """Fetch metadata for the configured Google Drive root folder."""
+        try:
+            meta = self._service.files().get(fileId=self.root_folder_id, fields="id, name, mimeType").execute()
+            if meta.get("mimeType") != FOLDER_MIME:
+                raise StorageError(f"Google Drive ID '{self.root_folder_id}' is not a folder.")
+            return {"id": str(meta["id"]), "name": str(meta.get("name") or "")}
+        except StorageError:
+            raise
+        except Exception as exc:
+            raise StorageError(f"Cannot access Google Drive folder '{self.root_folder_id}': {exc}") from exc
+
+    def exists(self, key: str) -> bool:
+        try:
+            return self._find_file_id(key) is not None
+        except Exception as exc:
+            raise StorageError(f"Failed to check Google Drive key '{key}': {exc}") from exc
+
+    def _upload_media(self, key: str, media: Any) -> None:
+        parent_id, name = self._resolve_parent_and_name(key, create_folders=True)
+        existing_id = self._find_child(parent_id, name, is_folder=False)
+        if existing_id:
+            self._service.files().update(fileId=existing_id, media_body=media, fields="id").execute()
+        else:
+            meta = {"name": name, "parents": [parent_id]}
+            self._service.files().create(body=meta, media_body=media, fields="id").execute()
+
+    def put_file(self, local_path: Path, key: str) -> None:
+        try:
+            media = self._media_file_upload(str(local_path), resumable=True)
+            self._upload_media(key, media)
+        except Exception as exc:
+            raise StorageError(f"Failed to upload '{local_path}' to Google Drive key '{key}': {exc}") from exc
+
+    def put_bytes(self, data: bytes, key: str) -> None:
+        try:
+            media = self._media_bytes_upload(io.BytesIO(data), mimetype="application/octet-stream", resumable=False)
+            self._upload_media(key, media)
+        except Exception as exc:
+            raise StorageError(f"Failed to upload bytes to Google Drive key '{key}': {exc}") from exc
+
+    def _download_to_stream(self, file_id: str, stream: io.BufferedIOBase | io.BytesIO) -> None:
+        request = self._service.files().get_media(fileId=file_id)
+        downloader = self._media_download(stream, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+
+    def get_bytes(self, key: str) -> bytes:
+        file_id = self._find_file_id(key)
+        if not file_id:
+            raise StorageError(f"Google Drive key not found: '{key}'")
+        try:
+            buf = io.BytesIO()
+            self._download_to_stream(file_id, buf)
+            return buf.getvalue()
+        except Exception as exc:
+            raise StorageError(f"Failed to read Google Drive key '{key}': {exc}") from exc
+
+    def get_file(self, key: str, local_path: Path) -> None:
+        file_id = self._find_file_id(key)
+        if not file_id:
+            raise StorageError(f"Google Drive key not found: '{key}'")
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with local_path.open("wb") as fh:
+                self._download_to_stream(file_id, fh)
+        except Exception as exc:
+            raise StorageError(f"Failed to download Google Drive key '{key}' to '{local_path}': {exc}") from exc
+
+    def _walk_folder(self, folder_id: str, prefix: str, out: list[str]) -> None:
+        page_token: str | None = None
+        while True:
+            response = (
+                self._service.files()
+                .list(
+                    q=f"'{_escape_query_value(folder_id)}' in parents and trashed = false",
+                    fields="nextPageToken, files(id, name, mimeType)",
+                    pageSize=100,
+                    pageToken=page_token,
+                )
+                .execute()
+            )
+            for item in response.get("files", []):
+                rel = f"{prefix}/{item['name']}" if prefix else str(item["name"])
+                if item.get("mimeType") == FOLDER_MIME:
+                    self._walk_folder(str(item["id"]), rel, out)
+                else:
+                    out.append(rel)
+            page_token = response.get("nextPageToken")
+            if not page_token:
+                break
+
+    def list_keys(self, prefix: str = "") -> list[str]:
+        norm_prefix = normalize_key(prefix) if prefix else ""
+        try:
+            if not norm_prefix:
+                found: list[str] = []
+                self._walk_folder(self.root_folder_id, "", found)
+                return sorted(found)
+
+            # Traverse directly to prefix folder when it ends with '/' or names a folder.
+            parts = norm_prefix.rstrip("/").split("/")
+            folder_id = self.root_folder_id
+            for part in parts:
+                child = self._find_child(folder_id, part, is_folder=True)
+                if not child:
+                    # Prefix may match partial file names at the current folder.
+                    found = []
+                    self._walk_folder(self.root_folder_id, "", found)
+                    return sorted(k for k in found if k.startswith(norm_prefix))
+                folder_id = child
+            found = []
+            self._walk_folder(folder_id, "/".join(parts), found)
+            return sorted(k for k in found if k.startswith(norm_prefix))
+        except Exception as exc:
+            raise StorageError(f"Failed to list Google Drive keys under '{prefix}': {exc}") from exc
+
+    def delete(self, key: str) -> None:
+        file_id = self._find_file_id(key)
+        if not file_id:
+            return
+        try:
+            self._service.files().delete(fileId=file_id).execute()
+        except Exception as exc:
+            raise StorageError(f"Failed to delete Google Drive key '{key}': {exc}") from exc
