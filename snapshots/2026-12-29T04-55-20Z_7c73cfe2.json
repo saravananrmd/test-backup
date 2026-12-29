@@ -1,0 +1,279 @@
+{
+  "version": 1,
+  "snapshot_id": "2026-12-29T04-55-20Z_7c73cfe2",
+  "created_at": "2026-12-29T04:55:20Z",
+  "parent_snapshot_id": "2026-12-29T04-36-19Z_588b1774",
+  "sources": {
+    "sara": "C:\\Users\\Administrator\\Desktop\\automated backup system"
+  },
+  "total_files": 38,
+  "total_bytes": 363657,
+  "files": [
+    {
+      "path": "sara/.gitignore",
+      "size": 102,
+      "mtime_ns": 1797929441305781500,
+      "sha256": "fc1725f2353a701f42a0473b1c81c2c8385aa14df264913a4c025e96d8764aa2",
+      "stored_size": 102
+    },
+    {
+      "path": "sara/README.md",
+      "size": 5251,
+      "mtime_ns": 1798434184629638900,
+      "sha256": "4a5475d13827e396225ed7051b85f5967196d2a1ee5142aed562f284067734a3",
+      "stored_size": 5251
+    },
+    {
+      "path": "sara/backup.py",
+      "size": 392,
+      "mtime_ns": 1797929298291049500,
+      "sha256": "312be3215da0d222c643d6355eb030bd17a9812ba70810ab76b8c2a55e2edb8b",
+      "stored_size": 392
+    },
+    {
+      "path": "sara/config.example.toml",
+      "size": 3396,
+      "mtime_ns": 1797929441115465400,
+      "sha256": "fb7e5734efdc636f7c3b483d7051697c7480ce7316b1d3a30f4d19a3eb88f8fd",
+      "stored_size": 3396
+    },
+    {
+      "path": "sara/config.toml",
+      "size": 849,
+      "mtime_ns": 1798520112741728400,
+      "sha256": "baf00fcd3acabcdf5fefeaf4f4e14719a5e8f3ab1bf3c4ebbd8aebe63d5abde9",
+      "stored_size": 849
+    },
+    {
+      "path": "sara/logs/backup.log",
+      "size": 5880,
+      "mtime_ns": 1798520033214958300,
+      "sha256": "c370d04d63680d5b2218acd45944526a679c24e5da29f21ef17c62f4851d1f5c",
+      "stored_size": 5880
+    },
+    {
+      "path": "sara/pyproject.toml",
+      "size": 848,
+      "mtime_ns": 1798430718486923100,
+      "sha256": "47049ecb3ffea1eedcbd3f1e0047f9b19300b02e8ca168c81a59970495903359",
+      "stored_size": 848
+    },
+    {
+      "path": "sara/requirements-cloud.txt",
+      "size": 312,
+      "mtime_ns": 1797929298113329400,
+      "sha256": "1a90ba591a4754f94a2b4a250698b97bc28b776f1781d53e889315b77fd84d04",
+      "stored_size": 312
+    },
+    {
+      "path": "sara/run_AutomatedBackupSystem.cmd",
+      "size": 336,
+      "mtime_ns": 1798437712634616700,
+      "sha256": "a356d926863d70fb1246bdc635efe72398bf1afb8b84bb4db36890cc2fff1702",
+      "stored_size": 336
+    },
+    {
+      "path": "sara/run_test.cmd",
+      "size": 336,
+      "mtime_ns": 1798431980734632100,
+      "sha256": "a356d926863d70fb1246bdc635efe72398bf1afb8b84bb4db36890cc2fff1702",
+      "stored_size": 336
+    },
+    {
+      "path": "sara/src/backup_system/__init__.py",
+      "size": 66,
+      "mtime_ns": 1797929298182683900,
+      "sha256": "a18d9384515bd41a79265b57073f076ea90f4009bd7f66f0423a477524655674",
+      "stored_size": 66
+    },
+    {
+      "path": "sara/src/backup_system/__main__.py",
+      "size": 196,
+      "mtime_ns": 1797929298236809900,
+      "sha256": "84e2daf9f7174f02ed672f7daa478594dfb3ed304766fd556442d94b5fe868e9",
+      "stored_size": 196
+    },
+    {
+      "path": "sara/src/backup_system/backends/__init__.py",
+      "size": 1735,
+      "mtime_ns": 1798434153142204100,
+      "sha256": "ad0859a4de685b9a77c2598989bd4bb27667d40988e952e0b262a1a92f8c91ac",
+      "stored_size": 1735
+    },
+    {
+      "path": "sara/src/backup_system/backends/base.py",
+      "size": 1708,
+      "mtime_ns": 1797929357587128100,
+      "sha256": "9d49b6f6f1ca1a9cfd6941021c436c70c18ac1a6cf9f5dbfc528477e2759e978",
+      "stored_size": 1708
+    },
+    {
+      "path": "sara/src/backup_system/backends/gdrive.py",
+      "size": 17862,
+      "mtime_ns": 1798432464942965700,
+      "sha256": "1c922c2f5c04b4cebf1b2566799cf63b59f1ec7c11ee678f0d933cc20e6e703b",
+      "stored_size": 17862
+    },
+    {
+      "path": "sara/src/backup_system/backends/github.py",
+      "size": 13023,
+      "mtime_ns": 1798434129556849500,
+      "sha256": "1c83ce02a49fd85ecce0d535e7bce1173fae7f96e66697804a0d589e2d7c64e8",
+      "stored_size": 13023
+    },
+    {
+      "path": "sara/src/backup_system/backends/local.py",
+      "size": 4427,
+      "mtime_ns": 1797929357690668000,
+      "sha256": "8d1406c583cf900608526ff59abd497dcc984892402d927396812e71a28a60d4",
+      "stored_size": 4427
+    },
+    {
+      "path": "sara/src/backup_system/backends/s3.py",
+      "size": 6343,
+      "mtime_ns": 1797929357813091400,
+      "sha256": "3b2bb2c724659c26fe0477fc5d7b261149c9a200cb06841ddf4a3609e99cd60a",
+      "stored_size": 6343
+    },
+    {
+      "path": "sara/src/backup_system/cli.py",
+      "size": 17017,
+      "mtime_ns": 1798518382071438200,
+      "sha256": "eb59110ee64c45c1cba756bae11076cc92ebcef166431af73dfaef470481c0ad",
+      "stored_size": 17017
+    },
+    {
+      "path": "sara/src/backup_system/config.py",
+      "size": 12483,
+      "mtime_ns": 1798518366464438600,
+      "sha256": "f238d79c017c0af8d9cf22581180f87d9b15fc87dcdb3c9ef4985c9eebd09e76",
+      "stored_size": 12483
+    },
+    {
+      "path": "sara/src/backup_system/engine.py",
+      "size": 28374,
+      "mtime_ns": 1798518366626852500,
+      "sha256": "589451b045e07c55d6c4405c4962639980487bd988badfa1e648f7b66ddc9382",
+      "stored_size": 28374
+    },
+    {
+      "path": "sara/src/backup_system/logging_utils.py",
+      "size": 2355,
+      "mtime_ns": 1798430762600777400,
+      "sha256": "7986503008a0cebf6396c49bcb8c1465862ba3c22e119fd115695944651726fe",
+      "stored_size": 2355
+    },
+    {
+      "path": "sara/src/backup_system/models.py",
+      "size": 4694,
+      "mtime_ns": 1798518366306037500,
+      "sha256": "0535dc6a851b35591b0e37dc35c3b4a4fa650db0dfdec545ec55eafebb5bcc01",
+      "stored_size": 4694
+    },
+    {
+      "path": "sara/src/backup_system/scheduler.py",
+      "size": 6946,
+      "mtime_ns": 1797929722591394200,
+      "sha256": "fd64053ec4411e2a6d38d05f509ecb1b68a353eac132236d27cb5319fefc5a9a",
+      "stored_size": 6946
+    },
+    {
+      "path": "sara/src/backup_system/web.py",
+      "size": 62316,
+      "mtime_ns": 1798518382237581300,
+      "sha256": "c11d4a289653ab93e13c616cf45fadbc245d50032ba4db34c0a891062fe9ea76",
+      "stored_size": 62316
+    },
+    {
+      "path": "sara/src/backup_system/web/app.css",
+      "size": 20667,
+      "mtime_ns": 1798518416236792000,
+      "sha256": "cc147b81fbfaf49dbe724b7379e29565709328f0bf3c290a9c5948c54eab92de",
+      "stored_size": 20667
+    },
+    {
+      "path": "sara/src/backup_system/web/app.js",
+      "size": 70777,
+      "mtime_ns": 1798518416387256800,
+      "sha256": "2894d77ccc25ca7cdee12a94c0691a6cee716da3048e70ed20c82a3a9f713da3",
+      "stored_size": 70777
+    },
+    {
+      "path": "sara/src/backup_system/web/index.html",
+      "size": 21883,
+      "mtime_ns": 1798518416059095600,
+      "sha256": "2d3f19387ac6e1f7de017d9f182111df2e368215fe52ef05976b62127433aa1c",
+      "stored_size": 21883
+    },
+    {
+      "path": "sara/start_web_ui.cmd",
+      "size": 87,
+      "mtime_ns": 1798430718628650500,
+      "sha256": "653a40679264a7f13928ecd6f66ccde8e5cd4c8dc55214adf62cfd066605ef19",
+      "stored_size": 87
+    },
+    {
+      "path": "sara/tests/test_cli.py",
+      "size": 2429,
+      "mtime_ns": 1797929413864034500,
+      "sha256": "0bcb72f513be91d6336dc677348e97ca9ec43bdc69e2d535e1714813f87e73a4",
+      "stored_size": 2429
+    },
+    {
+      "path": "sara/tests/test_config.py",
+      "size": 6264,
+      "mtime_ns": 1798518431976883500,
+      "sha256": "cbd91e49daae252330b87c055c17a6fc56203c6d3462ee60b9852fb368b200d0",
+      "stored_size": 6264
+    },
+    {
+      "path": "sara/tests/test_engine.py",
+      "size": 9182,
+      "mtime_ns": 1798518431778064500,
+      "sha256": "63bd80ccf3a5c09ff3cf6510daca81fbc11677d581aada7e3f51c1a0aeb88b80",
+      "stored_size": 9182
+    },
+    {
+      "path": "sara/tests/test_gdrive_backend.py",
+      "size": 5348,
+      "mtime_ns": 1797929413463786000,
+      "sha256": "cb4fbb9c4310f4f486bfebd591d39bba4f76644ecc02b89f1282d834b282150a",
+      "stored_size": 5348
+    },
+    {
+      "path": "sara/tests/test_github_backend.py",
+      "size": 5580,
+      "mtime_ns": 1798434184094201200,
+      "sha256": "4e55fd3520178205e936b9f2bfdc7de699737b865eea802df45140cc2e80401a",
+      "stored_size": 5580
+    },
+    {
+      "path": "sara/tests/test_local_backend.py",
+      "size": 1852,
+      "mtime_ns": 1797929413122946300,
+      "sha256": "d28d1767b46f99a9e85a1708dd44acfa0c3938a6f6bbc1f6caad9f39f85302cc",
+      "stored_size": 1852
+    },
+    {
+      "path": "sara/tests/test_s3_backend.py",
+      "size": 4085,
+      "mtime_ns": 1797929413246933800,
+      "sha256": "1055f94563dc6eb6d678558cf9c285542dd2c8123f311d5767b76974081f1c5f",
+      "stored_size": 4085
+    },
+    {
+      "path": "sara/tests/test_scheduler.py",
+      "size": 3132,
+      "mtime_ns": 1797929722884057200,
+      "sha256": "774700d094558c31ba0a90d58cd7b0a3da00fab42de65c353df8e3c09b69c46e",
+      "stored_size": 3132
+    },
+    {
+      "path": "sara/tests/test_web.py",
+      "size": 15124,
+      "mtime_ns": 1798518432176101200,
+      "sha256": "e5b87205e41d3e81b6cd566127d8e6dd75769bface239efb7d8946a9e6f6b7b5",
+      "stored_size": 15124
+    }
+  ]
+}
