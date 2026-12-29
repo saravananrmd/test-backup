@@ -1,0 +1,115 @@
+"""Local folder / external drive storage backend with atomic writes."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+from .base import StorageBackend, StorageError, normalize_key
+
+
+class LocalBackend(StorageBackend):
+    """Stores objects and manifests in a local or mounted external directory."""
+
+    def __init__(self, root: str | Path) -> None:
+        self.root = Path(root).expanduser().resolve()
+
+    def _resolve(self, key: str) -> Path:
+        norm = normalize_key(key)
+        target = (self.root / Path(*norm.split("/"))).resolve()
+        try:
+            target.relative_to(self.root)
+        except ValueError as exc:
+            raise StorageError(f"Key escapes backend root: {key!r}") from exc
+        return target
+
+    def check_connection(self) -> None:
+        # On Windows, check that the drive anchor exists before creating folders
+        # so an unplugged external drive fails clearly instead of misbehaving.
+        drive = self.root.anchor
+        if drive and not Path(drive).exists():
+            raise StorageError(f"Drive or root '{drive}' is not available for target '{self.root}'.")
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            probe_fd, probe_name = tempfile.mkstemp(prefix=".backup_probe_", dir=self.root)
+            os.close(probe_fd)
+            Path(probe_name).unlink(missing_ok=True)
+        except OSError as exc:
+            raise StorageError(f"Local target '{self.root}' is not writable: {exc}") from exc
+
+    def exists(self, key: str) -> bool:
+        return self._resolve(key).is_file()
+
+    def _atomic_write_from_file(self, src: Path, dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", dir=dest.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as dst_fh, src.open("rb") as src_fh:
+                shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+                dst_fh.flush()
+                os.fsync(dst_fh.fileno())
+            os.replace(tmp_path, dest)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def put_file(self, local_path: Path, key: str) -> None:
+        dest = self._resolve(key)
+        try:
+            self._atomic_write_from_file(local_path, dest)
+        except OSError as exc:
+            raise StorageError(f"Failed to write '{dest}': {exc}") from exc
+
+    def put_bytes(self, data: bytes, key: str) -> None:
+        dest = self._resolve(key)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", dir=dest.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, dest)
+        except OSError as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise StorageError(f"Failed to write '{dest}': {exc}") from exc
+
+    def get_bytes(self, key: str) -> bytes:
+        src = self._resolve(key)
+        try:
+            return src.read_bytes()
+        except OSError as exc:
+            raise StorageError(f"Failed to read '{src}': {exc}") from exc
+
+    def get_file(self, key: str, local_path: Path) -> None:
+        src = self._resolve(key)
+        try:
+            self._atomic_write_from_file(src, local_path)
+        except OSError as exc:
+            raise StorageError(f"Failed to restore '{src}' to '{local_path}': {exc}") from exc
+
+    def list_keys(self, prefix: str = "") -> list[str]:
+        if not self.root.exists():
+            return []
+        norm_prefix = normalize_key(prefix) if prefix else ""
+        keys: list[str] = []
+        for path in self.root.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(self.root).as_posix()
+            if rel.startswith(".") or "/.tmp_" in rel:
+                continue
+            if not norm_prefix or rel.startswith(norm_prefix):
+                keys.append(rel)
+        return sorted(keys)
+
+    def delete(self, key: str) -> None:
+        target = self._resolve(key)
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            raise StorageError(f"Failed to delete '{target}': {exc}") from exc
