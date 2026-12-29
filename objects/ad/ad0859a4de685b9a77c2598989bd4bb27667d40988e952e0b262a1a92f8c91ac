@@ -1,0 +1,53 @@
+"""Storage backend factory and exports."""
+
+from __future__ import annotations
+
+from ..config import TargetConfig
+from .base import StorageBackend, StorageError
+from .gdrive import GoogleDriveBackend
+from .github import GitHubBackend
+from .local import LocalBackend
+from .s3 import S3Backend
+
+__all__ = [
+    "StorageBackend",
+    "StorageError",
+    "LocalBackend",
+    "S3Backend",
+    "GoogleDriveBackend",
+    "GitHubBackend",
+    "create_backend",
+]
+
+
+def create_backend(target: TargetConfig) -> StorageBackend:
+    """Instantiate a storage backend from a validated ``TargetConfig``."""
+    opts = target.options
+    if target.type == "local":
+        return LocalBackend(opts["path"])
+    if target.type == "s3":
+        return S3Backend(
+            bucket=opts["bucket"],
+            prefix=opts.get("prefix", ""),
+            region_name=opts.get("region"),
+            endpoint_url=opts.get("endpoint_url"),
+            profile_name=opts.get("profile"),
+            access_key_env=opts.get("access_key_env"),
+            secret_key_env=opts.get("secret_key_env"),
+        )
+    if target.type == "gdrive":
+        return GoogleDriveBackend(
+            folder_id=opts["folder_id"],
+            service_account_file=opts.get("service_account_file"),
+            client_secrets_file=opts.get("client_secrets_file"),
+            token_file=opts.get("token_file"),
+        )
+    if target.type == "github":
+        return GitHubBackend(
+            repo=opts["repo"],
+            branch=opts.get("branch", "main"),
+            prefix=opts.get("prefix", ""),
+            token_env=opts.get("token_env"),
+            token_file=opts.get("token_file"),
+        )
+    raise StorageError(f"Unsupported backend type: {target.type!r}")
