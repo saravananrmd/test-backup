@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from backup_system.config import ScheduleConfig
+from backup_system.scheduler import SchedulerError, build_create_command, install_task, render_runner_script
+
+
+class SchedulerTests(unittest.TestCase):
+    def test_build_create_commands(self) -> None:
+        script = Path(r"C:\My Backups\run_task.cmd")
+        cfg = ScheduleConfig(task_name="MyBackup", frequency="daily", time="02:15")
+
+        daily = build_create_command(cfg, script)
+        self.assertIn("DAILY", daily)
+        self.assertIn("02:15", daily)
+        self.assertIn("/TN", daily)
+        self.assertIn("MyBackup", daily)
+        tr_idx = daily.index("/TR") + 1
+        self.assertTrue(daily[tr_idx].startswith('"') and daily[tr_idx].endswith('"'))
+
+        weekly = build_create_command(cfg, script, frequency="weekly", day_of_week="fri", start_time="23:45")
+        self.assertIn("WEEKLY", weekly)
+        self.assertIn("FRI", weekly)
+        self.assertIn("23:45", weekly)
+
+        hourly = build_create_command(cfg, script, frequency="hourly", interval_hours=4, start_time="08:00")
+        self.assertIn("HOURLY", hourly)
+        self.assertIn("4", hourly)
+        self.assertIn("08:00", hourly)
+
+        onlogon = build_create_command(cfg, script, frequency="onlogon", run_highest=True)
+        self.assertIn("ONLOGON", onlogon)
+        self.assertIn("/RL", onlogon)
+        self.assertIn("HIGHEST", onlogon)
+
+    def test_rejects_invalid_schedule_values(self) -> None:
+        script = Path("run.cmd")
+        cfg = ScheduleConfig()
+        with self.assertRaises(SchedulerError):
+            build_create_command(cfg, script, frequency="daily", start_time="25:00")
+        with self.assertRaises(SchedulerError):
+            build_create_command(cfg, script, frequency="weekly", day_of_week="FUNDAY")
+        with self.assertRaises(SchedulerError):
+            build_create_command(cfg, script, frequency="hourly", interval_hours=24)
+
+    def test_render_runner_quotes_spaced_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "folder with spaces" / "config.toml"
+            content = render_runner_script(r"C:\Program Files\Python311\python.exe", cfg_path)
+            self.assertIn('"@echo off"'.replace('"', ""), content)
+            self.assertIn(r'"C:\Program Files\Python311\python.exe"', content)
+            self.assertIn(str(cfg_path.resolve()), content)
+
+    def test_install_dry_run_writes_no_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text("", encoding="utf-8")
+            cmd, script_path, content, proc = install_task(
+                ScheduleConfig(task_name="DryTask"),
+                cfg_path,
+                dry_run=True,
+            )
+            self.assertIsNone(proc)
+            self.assertFalse(script_path.exists())
+            self.assertIn("schtasks", cmd[0])
+            self.assertIn("DryTask", content + " ".join(cmd))
+
+
+if __name__ == "__main__":
+    unittest.main()
