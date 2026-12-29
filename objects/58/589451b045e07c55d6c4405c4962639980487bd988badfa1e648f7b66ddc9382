@@ -1,0 +1,731 @@
+"""Core content-addressed incremental backup, restore, and verify engine."""
+
+from __future__ import annotations
+
+import fnmatch
+import gzip
+import hashlib
+import json
+import logging
+import os
+import shutil
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from .backends.base import StorageBackend, StorageError
+from .config import SourceConfig
+from .models import BackupResult, FileRecord, RestoreResult, SnapshotManifest, VerifyResult
+
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+logger = logging.getLogger("backup_system.engine")
+
+
+def _calc_percent(done_bytes: int, total_bytes: int, done_files: int, total_files: int) -> float:
+    if total_files <= 0:
+        return 100.0
+    if total_bytes > 0:
+        return round(min(100.0, max(0.0, (done_bytes / total_bytes) * 100.0)), 1)
+    return round(min(100.0, max(0.0, (done_files / total_files) * 100.0)), 1)
+
+HASH_CHUNK_SIZE = 1024 * 1024  # 1 MiB
+LATEST_KEY = "latest.json"
+SNAPSHOTS_PREFIX = "snapshots/"
+
+
+def object_key(sha256: str, *, compressed: bool = False) -> str:
+    """Return content-addressed storage key for a SHA-256 hex digest."""
+    suffix = ".gz" if compressed else ""
+    return f"objects/{sha256[:2]}/{sha256}{suffix}"
+
+
+def _compress_to_temp(src_path: Path, level: int) -> tuple[Path, int]:
+    """Stream-compress ``src_path`` into a temporary gzip file."""
+    fd, tmp_name = tempfile.mkstemp(prefix="backup_gz_", suffix=".gz")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as raw_fh:
+            with gzip.GzipFile(filename="", mode="wb", compresslevel=level, fileobj=raw_fh, mtime=0) as gz_fh:
+                with src_path.open("rb") as src_fh:
+                    shutil.copyfileobj(src_fh, gz_fh, length=HASH_CHUNK_SIZE)
+        return tmp_path, tmp_path.stat().st_size
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _decompress_file(gz_path: Path, dest_path: Path) -> None:
+    """Stream-decompress a gzip file into ``dest_path`` preserving exact bytes."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(gz_path, "rb") as src_fh, dest_path.open("wb") as dst_fh:
+        shutil.copyfileobj(src_fh, dst_fh, length=HASH_CHUNK_SIZE)
+
+
+def snapshot_key(snapshot_id: str) -> str:
+    """Return storage key for a snapshot manifest."""
+    return f"{SNAPSHOTS_PREFIX}{snapshot_id}.json"
+
+
+def generate_snapshot_id() -> tuple[str, str]:
+    """Generate a sortable UTC snapshot ID and ISO-8601 timestamp."""
+    now = datetime.now(timezone.utc)
+    iso = now.isoformat(timespec="seconds").replace("+00:00", "Z")
+    stamp = now.strftime("%Y-%m-%dT%H-%M-%SZ")
+    suffix = uuid.uuid4().hex[:8]
+    return f"{stamp}_{suffix}", iso
+
+
+def compute_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of a local file."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(HASH_CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def should_exclude(rel_posix_path: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    """Check whether a relative POSIX path matches any exclude pattern.
+
+    Matches case-insensitively (for Windows consistency) against:
+    - the full relative path (e.g. ``build/*.log``, ``cache/**``)
+    - the filename/basename (e.g. ``*.tmp``, ``Thumbs.db``)
+    - any individual path component (e.g. ``node_modules``, ``__pycache__``, ``.git``)
+    """
+    if not patterns:
+        return False
+    norm_path = rel_posix_path.replace("\\", "/").lstrip("/").lower()
+    parts = norm_path.split("/")
+    name = parts[-1]
+
+    for raw_pattern in patterns:
+        pattern = raw_pattern.replace("\\", "/").strip().lower()
+        if not pattern:
+            continue
+        if pattern.endswith("/"):
+            dir_name = pattern.rstrip("/")
+            if dir_name in parts:
+                return True
+            if norm_path.startswith(dir_name + "/"):
+                return True
+            continue
+        if fnmatch.fnmatchcase(norm_path, pattern):
+            return True
+        if fnmatch.fnmatchcase(name, pattern):
+            return True
+        if "/" not in pattern and any(fnmatch.fnmatchcase(part, pattern) for part in parts):
+            return True
+        if pattern.endswith("/**"):
+            prefix = pattern[:-3].rstrip("/")
+            if norm_path == prefix or norm_path.startswith(prefix + "/"):
+                return True
+    return False
+
+
+def _dir_excluded(rel_posix_dir: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    """Return True if an entire directory should be pruned during walking."""
+    return should_exclude(rel_posix_dir, patterns) or should_exclude(rel_posix_dir + "/", patterns)
+
+
+def scan_sources(
+    sources: tuple[SourceConfig, ...] | list[SourceConfig],
+    global_exclude: tuple[str, ...] = (),
+) -> tuple[dict[str, tuple[Path, int, int]], list[str]]:
+    """Walk all configured sources and collect file metadata.
+
+    Returns ``(files_map, errors)`` where ``files_map`` maps snapshot-relative
+    POSIX path (``<source_name>/<rel_path>``) to ``(abs_path, size, mtime_ns)``.
+    """
+    discovered: dict[str, tuple[Path, int, int]] = {}
+    errors: list[str] = []
+
+    for source in sources:
+        if not source.path.exists():
+            msg = f"Source directory does not exist: {source.path}"
+            logger.error(msg)
+            errors.append(msg)
+            continue
+        if not source.path.is_dir():
+            msg = f"Source path is not a directory: {source.path}"
+            logger.error(msg)
+            errors.append(msg)
+            continue
+
+        patterns = (*global_exclude, *source.exclude)
+
+        def _on_walk_error(exc: OSError) -> None:
+            msg = f"Cannot access directory while scanning '{source.name}': {exc}"
+            logger.warning(msg)
+            errors.append(msg)
+
+        for root, dirnames, filenames in os.walk(source.path, followlinks=False, onerror=_on_walk_error):
+            root_path = Path(root)
+            rel_root = root_path.relative_to(source.path)
+
+            # Prune excluded or symlinked directories in-place.
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                dpath = root_path / dname
+                if dpath.is_symlink():
+                    continue
+                rel_dir = (rel_root / dname).as_posix()
+                if _dir_excluded(rel_dir, patterns):
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                fpath = root_path / fname
+                if fpath.is_symlink():
+                    continue
+                rel_file = (rel_root / fname).as_posix()
+                if should_exclude(rel_file, patterns):
+                    continue
+                try:
+                    stat = fpath.stat()
+                except OSError as exc:
+                    msg = f"Cannot stat '{fpath}': {exc}"
+                    logger.warning(msg)
+                    errors.append(msg)
+                    continue
+
+                snap_rel_path = f"{source.name}/{rel_file}"
+                discovered[snap_rel_path] = (fpath, stat.st_size, stat.st_mtime_ns)
+
+    return discovered, errors
+
+
+def load_latest_manifest(backend: StorageBackend) -> SnapshotManifest | None:
+    """Load the latest snapshot manifest, or return None if repository is empty."""
+    if not backend.exists(LATEST_KEY):
+        return None
+    pointer = json.loads(backend.get_bytes(LATEST_KEY).decode("utf-8"))
+    snap_id = pointer.get("snapshot_id")
+    if not snap_id:
+        return None
+    return load_snapshot(backend, str(snap_id))
+
+
+def load_snapshot(backend: StorageBackend, snapshot_id: str) -> SnapshotManifest:
+    """Load a specific snapshot manifest (or ``'latest'``)."""
+    resolved_id = snapshot_id
+    if snapshot_id == "latest":
+        if not backend.exists(LATEST_KEY):
+            raise StorageError("No snapshots exist in this target yet.")
+        pointer = json.loads(backend.get_bytes(LATEST_KEY).decode("utf-8"))
+        resolved_id = str(pointer["snapshot_id"])
+
+    key = snapshot_key(resolved_id)
+    if not backend.exists(key):
+        raise StorageError(f"Snapshot '{resolved_id}' not found in target.")
+    data = json.loads(backend.get_bytes(key).decode("utf-8"))
+    return SnapshotManifest.from_dict(data)
+
+
+def list_snapshots(backend: StorageBackend) -> list[dict[str, object]]:
+    """Return summary dicts for all snapshots in the backend, newest first."""
+    keys = [k for k in backend.list_keys(SNAPSHOTS_PREFIX) if k.endswith(".json")]
+    summaries: list[dict[str, object]] = []
+    for key in sorted(keys, reverse=True):
+        try:
+            data = json.loads(backend.get_bytes(key).decode("utf-8"))
+            summaries.append(
+                {
+                    "snapshot_id": data["snapshot_id"],
+                    "created_at": data["created_at"],
+                    "parent_snapshot_id": data.get("parent_snapshot_id"),
+                    "total_files": int(data.get("total_files", len(data.get("files", [])))),
+                    "total_bytes": int(data.get("total_bytes", 0)),
+                }
+            )
+        except (KeyError, ValueError, StorageError) as exc:
+            logger.warning("Skipping unreadable snapshot '%s': %s", key, exc)
+    return summaries
+
+
+def run_backup(
+    sources: tuple[SourceConfig, ...] | list[SourceConfig],
+    global_exclude: tuple[str, ...],
+    target_name: str,
+    target_type: str,
+    backend: StorageBackend,
+    *,
+    dry_run: bool = False,
+    force_hash: bool = False,
+    compression: bool = False,
+    compression_level: int = 6,
+    on_progress: ProgressCallback | None = None,
+) -> BackupResult:
+    """Execute an incremental content-addressed backup against one target."""
+    start = time.monotonic()
+    result = BackupResult(target_name=target_name, target_type=target_type, dry_run=dry_run)
+
+    def _emit(
+        phase: str,
+        *,
+        percent: float,
+        files_done: int = 0,
+        files_total: int = 0,
+        bytes_done: int = 0,
+        bytes_total: int = 0,
+        current_file: str = "",
+    ) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(
+                {
+                    "phase": phase,
+                    "target": target_name,
+                    "percent": round(min(100.0, max(0.0, percent)), 1),
+                    "files_done": files_done,
+                    "files_total": files_total,
+                    "bytes_done": bytes_done,
+                    "bytes_total": bytes_total,
+                    "current_file": current_file,
+                }
+            )
+        except Exception:
+            pass
+
+    _emit("connecting", percent=0.0)
+    try:
+        backend.check_connection()
+    except Exception as exc:
+        result.fatal_error = str(exc)
+        result.duration_seconds = time.monotonic() - start
+        logger.error("[%s] Target unavailable: %s", target_name, exc)
+        return result
+
+    _emit("loading_manifest", percent=0.0)
+    try:
+        previous = load_latest_manifest(backend)
+    except Exception as exc:
+        result.fatal_error = f"Failed to load previous snapshot manifest: {exc}"
+        result.duration_seconds = time.monotonic() - start
+        logger.error("[%s] %s", target_name, result.fatal_error)
+        return result
+
+    prev_files = previous.files if previous else {}
+    # Map SHA-256 -> (is_compressed, stored_size) for deduplication across snapshots.
+    known_objects: dict[str, tuple[bool, int]] = {}
+    for record in prev_files.values():
+        stored_sz = record.stored_size if record.stored_size is not None else record.size
+        known_objects[record.sha256] = (record.compressed, stored_sz)
+
+    _emit("scanning", percent=0.0)
+    discovered, scan_errors = scan_sources(sources, global_exclude)
+    result.errors.extend(scan_errors)
+
+    snap_id, created_at = generate_snapshot_id()
+    result.snapshot_id = snap_id
+    new_files: dict[str, FileRecord] = {}
+
+    files_total = len(discovered)
+    bytes_total = sum(size for _, size, _ in discovered.values())
+    files_done = 0
+    bytes_done = 0
+    last_emit = 0.0
+
+    _emit("backing_up", percent=0.0 if files_total else 100.0, files_done=0, files_total=files_total, bytes_done=0, bytes_total=bytes_total)
+
+    for snap_rel_path in sorted(discovered):
+        abs_path, size, mtime_ns = discovered[snap_rel_path]
+        prev = prev_files.get(snap_rel_path)
+
+        # Fast-path: reuse previous SHA-256 when size and mtime match.
+        if not force_hash and prev is not None and prev.size == size and prev.mtime_ns == mtime_ns:
+            new_files[snap_rel_path] = prev
+            result.unchanged_files += 1
+        else:
+            try:
+                sha256 = compute_sha256(abs_path)
+            except OSError as exc:
+                msg = f"Failed to read '{abs_path}': {exc}"
+                logger.warning("[%s] %s", target_name, msg)
+                result.errors.append(msg)
+            else:
+                record = FileRecord(path=snap_rel_path, size=size, mtime_ns=mtime_ns, sha256=sha256)
+
+                if prev is None:
+                    result.new_files += 1
+                elif prev.sha256 == sha256:
+                    result.unchanged_files += 1
+                else:
+                    result.modified_files += 1
+
+                new_files[snap_rel_path] = record
+
+                # Upload object only if it does not already exist in the backend.
+                existing_meta = known_objects.get(sha256)
+                if existing_meta is not None:
+                    is_comp, stored_sz = existing_meta
+                    new_files[snap_rel_path] = FileRecord(
+                        path=snap_rel_path,
+                        size=size,
+                        mtime_ns=mtime_ns,
+                        sha256=sha256,
+                        compressed=is_comp,
+                        stored_size=stored_sz,
+                    )
+                    result.deduplicated_objects += 1
+                else:
+                    raw_key = object_key(sha256, compressed=False)
+                    gz_key = object_key(sha256, compressed=True)
+                    tmp_gz: Path | None = None
+                    try:
+                        if backend.exists(raw_key):
+                            known_objects[sha256] = (False, size)
+                            new_files[snap_rel_path] = FileRecord(
+                                path=snap_rel_path,
+                                size=size,
+                                mtime_ns=mtime_ns,
+                                sha256=sha256,
+                                compressed=False,
+                                stored_size=size,
+                            )
+                            result.deduplicated_objects += 1
+                        elif backend.exists(gz_key):
+                            known_objects[sha256] = (True, size)
+                            new_files[snap_rel_path] = FileRecord(
+                                path=snap_rel_path,
+                                size=size,
+                                mtime_ns=mtime_ns,
+                                sha256=sha256,
+                                compressed=True,
+                            )
+                            result.deduplicated_objects += 1
+                        else:
+                            use_compressed = False
+                            stored_sz = size
+                            upload_key = raw_key
+                            upload_path = abs_path
+                            if compression and size > 0:
+                                tmp_gz, gz_size = _compress_to_temp(abs_path, compression_level)
+                                if gz_size < size:
+                                    use_compressed = True
+                                    stored_sz = gz_size
+                                    upload_key = gz_key
+                                    upload_path = tmp_gz
+                                else:
+                                    tmp_gz.unlink(missing_ok=True)
+                                    tmp_gz = None
+
+                            if not dry_run:
+                                backend.put_file(upload_path, upload_key)
+                                logger.debug("[%s] Stored %s -> %s", target_name, snap_rel_path, upload_key)
+
+                            known_objects[sha256] = (use_compressed, stored_sz)
+                            new_files[snap_rel_path] = FileRecord(
+                                path=snap_rel_path,
+                                size=size,
+                                mtime_ns=mtime_ns,
+                                sha256=sha256,
+                                compressed=use_compressed,
+                                stored_size=stored_sz,
+                            )
+                            result.uploaded_objects += 1
+                            result.uploaded_bytes += stored_sz
+                            if use_compressed:
+                                result.compressed_objects += 1
+                                result.saved_bytes += size - stored_sz
+                    except Exception as exc:
+                        msg = f"Failed to store '{snap_rel_path}' ({raw_key}): {exc}"
+                        logger.warning("[%s] %s", target_name, msg)
+                        result.errors.append(msg)
+                        # Do not record a file in the manifest if its object failed to upload.
+                        new_files.pop(snap_rel_path, None)
+                    finally:
+                        if tmp_gz is not None:
+                            tmp_gz.unlink(missing_ok=True)
+
+        files_done += 1
+        bytes_done += size
+        now = time.monotonic()
+        if files_done == files_total or (now - last_emit) >= 0.1:
+            last_emit = now
+            pct = _calc_percent(bytes_done, bytes_total, files_done, files_total)
+            if not dry_run and files_done == files_total:
+                pct = min(pct, 99.0)
+            _emit(
+                "backing_up",
+                percent=pct,
+                files_done=files_done,
+                files_total=files_total,
+                bytes_done=bytes_done,
+                bytes_total=bytes_total,
+                current_file=snap_rel_path,
+            )
+
+    deleted_paths = set(prev_files) - set(discovered)
+    result.deleted_files = len(deleted_paths)
+    result.total_files = len(new_files)
+    result.total_bytes = sum(r.size for r in new_files.values())
+
+    manifest = SnapshotManifest(
+        snapshot_id=snap_id,
+        created_at=created_at,
+        parent_snapshot_id=previous.snapshot_id if previous else None,
+        sources={src.name: str(src.path) for src in sources},
+        files=new_files,
+    )
+
+    if not dry_run:
+        _emit(
+            "finalizing",
+            percent=99.0,
+            files_done=files_done,
+            files_total=files_total,
+            bytes_done=bytes_done,
+            bytes_total=bytes_total,
+            current_file="Saving snapshot manifest...",
+        )
+        try:
+            manifest_bytes = json.dumps(manifest.to_dict(), indent=2).encode("utf-8")
+            backend.put_bytes(manifest_bytes, snapshot_key(snap_id))
+
+            latest_payload = {
+                "snapshot_id": snap_id,
+                "created_at": created_at,
+                "total_files": manifest.total_files,
+                "total_bytes": manifest.total_bytes,
+            }
+            backend.put_bytes(json.dumps(latest_payload, indent=2).encode("utf-8"), LATEST_KEY)
+        except Exception as exc:
+            result.fatal_error = f"Failed to write snapshot manifest: {exc}"
+            logger.error("[%s] %s", target_name, result.fatal_error)
+
+    _emit(
+        "done",
+        percent=100.0,
+        files_done=files_done,
+        files_total=files_total,
+        bytes_done=bytes_done,
+        bytes_total=bytes_total,
+    )
+
+    result.duration_seconds = time.monotonic() - start
+    logger.info(
+        "[%s] %s snapshot %s: +%d new, ~%d modified, =%d unchanged, -%d deleted, "
+        "%d objects uploaded (%d bytes), %d deduplicated, %d errors (%.2fs)",
+        target_name,
+        "DRY-RUN" if dry_run else "Saved",
+        snap_id,
+        result.new_files,
+        result.modified_files,
+        result.unchanged_files,
+        result.deleted_files,
+        result.uploaded_objects,
+        result.uploaded_bytes,
+        result.deduplicated_objects,
+        len(result.errors),
+        result.duration_seconds,
+    )
+    return result
+
+
+def restore_snapshot(
+    backend: StorageBackend,
+    target_name: str,
+    destination: Path,
+    *,
+    snapshot_id: str = "latest",
+    path_prefix: str | None = None,
+    overwrite: bool = False,
+    on_progress: ProgressCallback | None = None,
+) -> RestoreResult:
+    """Restore files from a snapshot and verify every restored file's SHA-256."""
+    manifest = load_snapshot(backend, snapshot_id)
+    dest_root = destination.expanduser().resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    normalized_prefix = path_prefix.replace("\\", "/").strip("/") if path_prefix else None
+    result = RestoreResult(
+        target_name=target_name,
+        snapshot_id=manifest.snapshot_id,
+        destination=str(dest_root),
+    )
+
+    selected_paths = [
+        p
+        for p in sorted(manifest.files)
+        if not normalized_prefix or p == normalized_prefix or p.startswith(normalized_prefix + "/")
+    ]
+    files_total = len(selected_paths)
+    bytes_total = sum(manifest.files[p].size for p in selected_paths)
+    files_done = 0
+    bytes_done = 0
+    last_emit = 0.0
+
+    for snap_rel_path in selected_paths:
+        record = manifest.files[snap_rel_path]
+        target_path = (dest_root / Path(*snap_rel_path.split("/"))).resolve()
+        try:
+            target_path.relative_to(dest_root)
+        except ValueError:
+            result.errors.append(f"Unsafe path in manifest skipped: {snap_rel_path}")
+        else:
+            if target_path.exists() and not overwrite:
+                result.skipped_files += 1
+            else:
+                obj_key = object_key(record.sha256, compressed=record.compressed)
+                fallback_key = object_key(record.sha256, compressed=not record.compressed)
+                use_compressed = record.compressed
+                if not backend.exists(obj_key) and backend.exists(fallback_key):
+                    obj_key = fallback_key
+                    use_compressed = not record.compressed
+
+                tmp_gz_path: Path | None = None
+                try:
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    if use_compressed:
+                        fd, tmp_name = tempfile.mkstemp(prefix=".restore_gz_", suffix=".gz", dir=target_path.parent)
+                        os.close(fd)
+                        tmp_gz_path = Path(tmp_name)
+                        backend.get_file(obj_key, tmp_gz_path)
+                        _decompress_file(tmp_gz_path, target_path)
+                    else:
+                        backend.get_file(obj_key, target_path)
+
+                    actual_size = target_path.stat().st_size
+                    actual_hash = compute_sha256(target_path)
+                    if actual_size != record.size or actual_hash != record.sha256:
+                        target_path.unlink(missing_ok=True)
+                        result.errors.append(
+                            f"Integrity mismatch for '{snap_rel_path}': "
+                            f"expected {record.size} bytes / {record.sha256}, got {actual_size} bytes / {actual_hash}"
+                        )
+                    else:
+                        try:
+                            os.utime(target_path, ns=(record.mtime_ns, record.mtime_ns))
+                        except OSError:
+                            pass
+                        result.restored_files += 1
+                        result.restored_bytes += record.size
+                except Exception as exc:
+                    target_path.unlink(missing_ok=True)
+                    result.errors.append(f"Failed to restore '{snap_rel_path}': {exc}")
+                finally:
+                    if tmp_gz_path is not None:
+                        tmp_gz_path.unlink(missing_ok=True)
+
+        files_done += 1
+        bytes_done += record.size
+        now = time.monotonic()
+        if on_progress is not None and (files_done == files_total or (now - last_emit) >= 0.1):
+            last_emit = now
+            on_progress(
+                {
+                    "phase": "restoring",
+                    "target": target_name,
+                    "percent": _calc_percent(bytes_done, bytes_total, files_done, files_total),
+                    "files_done": files_done,
+                    "files_total": files_total,
+                    "bytes_done": bytes_done,
+                    "bytes_total": bytes_total,
+                    "current_file": snap_rel_path,
+                }
+            )
+
+    if on_progress is not None:
+        on_progress(
+            {
+                "phase": "done",
+                "target": target_name,
+                "percent": 100.0,
+                "files_done": files_done,
+                "files_total": files_total,
+                "bytes_done": bytes_done,
+                "bytes_total": bytes_total,
+                "current_file": "",
+            }
+        )
+
+    return result
+
+
+def verify_snapshot(
+    backend: StorageBackend,
+    target_name: str,
+    *,
+    snapshot_id: str = "latest",
+    deep: bool = False,
+    on_progress: ProgressCallback | None = None,
+) -> VerifyResult:
+    """Verify that all objects referenced by a snapshot exist (and optionally match SHA-256)."""
+    manifest = load_snapshot(backend, snapshot_id)
+    hash_compressed: dict[str, bool] = {}
+    for record in manifest.files.values():
+        hash_compressed[record.sha256] = hash_compressed.get(record.sha256, False) or record.compressed
+    unique_hashes = sorted(hash_compressed)
+    result = VerifyResult(
+        target_name=target_name,
+        snapshot_id=manifest.snapshot_id,
+        deep_check=deep,
+    )
+
+    total = len(unique_hashes)
+    done = 0
+    last_emit = 0.0
+
+    for sha256 in unique_hashes:
+        is_comp = hash_compressed[sha256]
+        obj_key = object_key(sha256, compressed=is_comp)
+        fallback_key = object_key(sha256, compressed=not is_comp)
+        if not backend.exists(obj_key) and backend.exists(fallback_key):
+            obj_key = fallback_key
+            is_comp = not is_comp
+
+        result.checked_objects += 1
+        if not backend.exists(obj_key):
+            result.missing_objects.append(obj_key)
+        elif deep:
+            try:
+                data = backend.get_bytes(obj_key)
+                if is_comp:
+                    data = gzip.decompress(data)
+                actual = hashlib.sha256(data).hexdigest()
+                if actual != sha256:
+                    result.corrupted_objects.append(obj_key)
+            except Exception as exc:
+                result.corrupted_objects.append(f"{obj_key} ({exc})")
+
+        done += 1
+        now = time.monotonic()
+        if on_progress is not None and (done == total or (now - last_emit) >= 0.1):
+            last_emit = now
+            on_progress(
+                {
+                    "phase": "verifying",
+                    "target": target_name,
+                    "percent": _calc_percent(0, 0, done, total),
+                    "files_done": done,
+                    "files_total": total,
+                    "bytes_done": 0,
+                    "bytes_total": 0,
+                    "current_file": obj_key,
+                }
+            )
+
+    if on_progress is not None:
+        on_progress(
+            {
+                "phase": "done",
+                "target": target_name,
+                "percent": 100.0,
+                "files_done": done,
+                "files_total": total,
+                "bytes_done": 0,
+                "bytes_total": 0,
+                "current_file": "",
+            }
+        )
+
+    return result
