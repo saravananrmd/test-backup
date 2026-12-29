@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Automated Backup System</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12"/>
+            <path d="m7 10 5 5 5-5"/>
+            <path d="M5 21h14a2 2 0 0 0 2-2v-3"/>
+            <path d="M3 16v3a2 2 0 0 0 2 2"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">Backup System</div>
+          <div class="brand-sub" id="app-version">v0.1.0</div>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Primary">
+        <button class="nav-item active" data-tab="overview">
+          <span class="nav-dot"></span>Overview
+        </button>
+        <button class="nav-item" data-tab="snapshots">
+          <span class="nav-dot"></span>Snapshots
+        </button>
+        <button class="nav-item" data-tab="schedule">
+          <span class="nav-dot"></span>Schedule
+        </button>
+        <button class="nav-item" data-tab="config">
+          <span class="nav-dot"></span>Configuration
+        </button>
+        <button class="nav-item" data-tab="logs">
+          <span class="nav-dot"></span>Logs
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="theme-switcher">
+          <div class="theme-switcher-head">
+            <span>Theme</span>
+            <button type="button" class="link-btn" id="btn-customize-theme">Customize</button>
+          </div>
+          <select id="theme-select" class="input select-sm" aria-label="Color theme">
+            <option value="slate">Dark Slate</option>
+            <option value="light">Clean Light</option>
+            <option value="ocean">Midnight Ocean</option>
+            <option value="emerald">Emerald Forest</option>
+            <option value="sunset">Warm Amber</option>
+            <option value="custom">Custom Theme</option>
+          </select>
+        </div>
+        <div class="status-pill" id="job-pill">
+          <span class="pulse-dot"></span>
+          <span id="job-pill-text">Idle</span>
+        </div>
+        <div class="config-path" id="sidebar-config-path" title="Configuration path"></div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">Overview</h1>
+          <p class="subtitle" id="page-subtitle">Incremental backups, targets, and live job status.</p>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-secondary" id="btn-refresh">Refresh</button>
+          <button class="btn btn-secondary" id="btn-open-restore">Restore</button>
+          <button class="btn btn-secondary" id="btn-dry-run">Dry Run</button>
+          <button class="btn btn-primary" id="btn-run-backup">Run Backup</button>
+        </div>
+      </header>
+
+      <div class="banner banner-warn hidden" id="config-banner">
+        <span id="config-banner-text"></span>
+        <button type="button" class="btn btn-primary btn-sm hidden" id="btn-banner-setup">Open Setup</button>
+      </div>
+
+      <!-- OVERVIEW TAB -->
+      <section class="tab-panel active" id="tab-overview">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Sources</div>
+            <div class="kpi-value" id="kpi-sources">0</div>
+            <div class="kpi-meta" id="kpi-sources-meta">Configured folders</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Targets Ready</div>
+            <div class="kpi-value" id="kpi-targets">0</div>
+            <div class="kpi-meta" id="kpi-targets-meta">Enabled destinations</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Latest Snapshot</div>
+            <div class="kpi-value kpi-value-sm" id="kpi-latest">None</div>
+            <div class="kpi-meta" id="kpi-latest-meta">No backups yet</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Total Protected</div>
+            <div class="kpi-value" id="kpi-bytes">0 B</div>
+            <div class="kpi-meta" id="kpi-files-meta">0 files in latest</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Backup Controls</h2>
+              <p class="card-desc">Choose options for manual backup or dry-run executions.</p>
+            </div>
+            <div class="inline-controls">
+              <label class="checkbox-label" title="Shrinks stored backup files losslessly. Restored files keep the exact original size and format.">
+                <input type="checkbox" id="opt-compress">
+                Shrink backup (lossless)
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="opt-force-hash">
+                Force SHA-256 re-hash
+              </label>
+            </div>
+          </div>
+          <div id="target-selector" class="chip-row"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Activity Console</h2>
+              <p class="card-desc" id="job-summary">No job has been run in this session yet.</p>
+            </div>
+            <span class="badge badge-neutral" id="job-status-badge">idle</span>
+          </div>
+          <div class="progress-panel hidden" id="job-progress-panel">
+            <div class="progress-header">
+              <div class="progress-phase" id="progress-phase">Preparing...</div>
+              <div class="progress-percent" id="progress-percent">0%</div>
+            </div>
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-track">
+              <div class="progress-fill" id="progress-fill" style="width: 0%"></div>
+            </div>
+            <div class="progress-meta">
+              <span id="progress-files">0 / 0 files</span>
+              <span id="progress-bytes">0 B / 0 B</span>
+              <span id="progress-speed"></span>
+              <span id="progress-eta"></span>
+            </div>
+            <div class="progress-file" id="progress-file"></div>
+          </div>
+          <div id="job-results" class="result-grid"></div>
+          <pre class="console" id="job-console">Ready. Click "Run Backup" or "Dry Run" to start.</pre>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h2>Source Folders</h2>
+            </div>
+            <div id="sources-list" class="stack-list"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h2>Backup Targets</h2>
+            </div>
+            <div id="targets-list" class="stack-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SNAPSHOTS TAB -->
+      <section class="tab-panel" id="tab-snapshots">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Snapshots</h2>
+              <p class="card-desc">Browse, verify, and restore point-in-time incremental snapshots.</p>
+            </div>
+            <div class="inline-controls">
+              <select id="snapshot-target-filter" class="input select-sm">
+                <option value="">All enabled targets</option>
+              </select>
+              <button class="btn btn-secondary btn-sm" id="btn-reload-snapshots">Reload</button>
+            </div>
+          </div>
+          <div id="snapshots-container"></div>
+        </div>
+      </section>
+
+      <!-- SCHEDULE TAB -->
+      <section class="tab-panel" id="tab-schedule">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Windows Task Scheduler</h2>
+                <p class="card-desc">Configure automatic background backups.</p>
+              </div>
+              <span class="badge badge-neutral" id="sched-badge">Checking</span>
+            </div>
+            <form id="schedule-form" class="form-grid">
+              <label class="field">
+                <span>Task Name</span>
+                <input type="text" id="sched-task-name" class="input" required>
+              </label>
+              <label class="field">
+                <span>Frequency</span>
+                <select id="sched-frequency" class="input">
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="hourly">Hourly</option>
+                  <option value="onlogon">On Logon</option>
+                </select>
+              </label>
+              <label class="field" id="field-sched-time">
+                <span>Start Time (24h HH:MM)</span>
+                <input type="time" id="sched-time" class="input" value="02:00">
+              </label>
+              <label class="field hidden" id="field-sched-day">
+                <span>Day of Week</span>
+                <select id="sched-day" class="input">
+                  <option value="MON">Monday</option>
+                  <option value="TUE">Tuesday</option>
+                  <option value="WED">Wednesday</option>
+                  <option value="THU">Thursday</option>
+                  <option value="FRI">Friday</option>
+                  <option value="SAT">Saturday</option>
+                  <option value="SUN">Sunday</option>
+                </select>
+              </label>
+              <label class="field hidden" id="field-sched-interval">
+                <span>Interval (hours, 1–23)</span>
+                <input type="number" id="sched-interval" class="input" min="1" max="23" value="1">
+              </label>
+              <label class="checkbox-label field-full">
+                <input type="checkbox" id="sched-highest">
+                Run with highest privileges (for admin-only folders)
+              </label>
+              <div class="form-actions field-full">
+                <button type="button" class="btn btn-secondary" id="btn-sched-preview">Preview Command</button>
+                <button type="submit" class="btn btn-primary">Install / Update Task</button>
+                <button type="button" class="btn btn-secondary" id="btn-sched-run">Run Now</button>
+                <button type="button" class="btn btn-danger" id="btn-sched-remove">Remove Task</button>
+              </div>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h2>Scheduler Output</h2>
+            </div>
+            <pre class="console console-tall" id="sched-output">Loading schedule status...</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- CONFIG TAB -->
+      <section class="tab-panel" id="tab-config">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Backup Setup</h2>
+              <p class="card-desc" id="config-editor-meta">Choose the folders to back up and where to store them.</p>
+            </div>
+            <div class="inline-controls">
+              <div class="segmented" role="tablist" aria-label="Configuration mode">
+                <button type="button" class="seg-btn active" id="btn-mode-visual">Visual Setup</button>
+                <button type="button" class="seg-btn" id="btn-mode-raw">Advanced TOML</button>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-load-example">Load Example</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-save-config">Save Configuration</button>
+            </div>
+          </div>
+
+          <div class="banner banner-error hidden" id="config-save-error"></div>
+
+          <!-- VISUAL SETUP FORM -->
+          <div id="config-visual-pane" class="visual-config">
+            <div class="config-section">
+              <div class="section-head">
+                <div>
+                  <h3>1. Folders to Back Up (Sources)</h3>
+                  <p class="card-desc">Pick one or more folders on your PC to include in incremental backups.</p>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-add-source">+ Add Source Folder</button>
+              </div>
+              <div id="cfg-sources-list" class="config-items"></div>
+            </div>
+
+            <div class="config-section">
+              <div class="section-head">
+                <div>
+                  <h3>2. Backup Place (Destinations)</h3>
+                  <p class="card-desc" id="cfg-drives-hint">Choose a local folder, external drive, or cloud storage destination.</p>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-add-target">+ Add Destination</button>
+              </div>
+              <div id="cfg-targets-list" class="config-items"></div>
+            </div>
+
+            <div class="config-section">
+              <div class="section-head">
+                <div>
+                  <h3>3. Exclude Patterns (Optional)</h3>
+                  <p class="card-desc">Skip temporary or cache files/folders (one pattern per line or comma-separated).</p>
+                </div>
+              </div>
+              <textarea id="cfg-exclude" class="input exclude-box" rows="3" placeholder="*.tmp, Thumbs.db, node_modules"></textarea>
+            </div>
+
+            <div class="config-section">
+              <div class="section-head">
+                <div>
+                  <h3>4. Backup Shrink &amp; Logging</h3>
+                  <p class="card-desc">Lossless compression saves disk/cloud space. Restored files always keep the exact same size, format, and checksum.</p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label class="checkbox-label field-full">
+                  <input type="checkbox" id="cfg-compression">
+                  Enable lossless backup shrink (gzip) — skips files that do not shrink
+                </label>
+                <label class="field">
+                  <span>Shrink Level (1 = Fast, 6 = Balanced, 9 = Smallest)</span>
+                  <select id="cfg-compression-level" class="input">
+                    <option value="1">1 — Fastest</option>
+                    <option value="3">3 — Fast</option>
+                    <option value="6" selected>6 — Balanced (Recommended)</option>
+                    <option value="9">9 — Maximum Shrink</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Log Level</span>
+                  <select id="cfg-log-level" class="input">
+                    <option value="INFO">INFO</option>
+                    <option value="DEBUG">DEBUG</option>
+                    <option value="WARNING">WARNING</option>
+                    <option value="ERROR">ERROR</option>
+                  </select>
+                </label>
+                <label class="field field-full">
+                  <span>Log File Path</span>
+                  <input type="text" id="cfg-log-file" class="input" placeholder="./logs/backup.log">
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- RAW TOML EDITOR -->
+          <div id="config-raw-pane" class="hidden">
+            <textarea id="config-editor" class="code-editor" spellcheck="false" placeholder="TOML configuration..."></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- LOGS TAB -->
+      <section class="tab-panel" id="tab-logs">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Backup Logs</h2>
+              <p class="card-desc" id="logs-meta">Tail of rotating backup log file.</p>
+            </div>
+            <div class="inline-controls">
+              <select id="logs-lines" class="input select-sm">
+                <option value="100">Last 100 lines</option>
+                <option value="250">Last 250 lines</option>
+                <option value="500">Last 500 lines</option>
+              </select>
+              <button class="btn btn-secondary btn-sm" id="btn-reload-logs">Refresh Logs</button>
+            </div>
+          </div>
+          <pre class="console console-tall" id="logs-console">No log entries yet.</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- RESTORE MODAL -->
+  <div class="modal-backdrop hidden" id="restore-modal" role="dialog" aria-modal="true" aria-labelledby="restore-title">
+    <div class="modal">
+      <div class="card-header">
+        <div>
+          <h2 id="restore-title">Restore Snapshot</h2>
+          <p class="card-desc" id="restore-subtitle"></p>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btn-close-modal" aria-label="Close">✕</button>
+      </div>
+      <form id="restore-form" class="form-grid">
+        <label class="field field-full">
+          <span>Restore From (Backup Location)</span>
+          <select id="restore-target" class="input" required></select>
+        </label>
+        <label class="field field-full">
+          <span>Snapshot</span>
+          <select id="restore-snapshot" class="input" required>
+            <option value="latest">Latest Snapshot</option>
+          </select>
+        </label>
+        <label class="field field-full">
+          <span>Restore To (Select Folder Location)</span>
+          <div class="input-with-btn">
+            <input type="text" id="restore-dest" class="input" placeholder="Choose a folder to restore files into..." required>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-browse-restore">Browse...</button>
+          </div>
+          <div class="quick-picks" id="restore-quick-picks"></div>
+        </label>
+        <label class="field field-full">
+          <span>Optional Path Filter (snapshot-relative folder or file)</span>
+          <input type="text" id="restore-path" class="input" placeholder="e.g. sara/invoices">
+        </label>
+        <label class="checkbox-label field-full">
+          <input type="checkbox" id="restore-overwrite">
+          Overwrite existing files in destination
+        </label>
+        <div class="form-actions field-full">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-restore">Cancel</button>
+          <button type="submit" class="btn btn-primary">Start Restore</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- CUSTOM THEME MODAL -->
+  <div class="modal-backdrop hidden" id="theme-modal" role="dialog" aria-modal="true" aria-labelledby="theme-modal-title">
+    <div class="modal">
+      <div class="card-header">
+        <div>
+          <h2 id="theme-modal-title">Customize Theme</h2>
+          <p class="card-desc">Modify colors, text size, and corner roundness. Changes preview live.</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btn-close-theme-modal" aria-label="Close">✕</button>
+      </div>
+      <form id="theme-form" class="form-grid">
+        <label class="field">
+          <span>Background</span>
+          <input type="color" id="ct-bg" class="color-input" value="#0b1120">
+        </label>
+        <label class="field">
+          <span>Card Surface</span>
+          <input type="color" id="ct-surface" class="color-input" value="#111827">
+        </label>
+        <label class="field">
+          <span>Sidebar</span>
+          <input type="color" id="ct-sidebar" class="color-input" value="#0d1424">
+        </label>
+        <label class="field">
+          <span>Text Color</span>
+          <input type="color" id="ct-text" class="color-input" value="#e5edf7">
+        </label>
+        <label class="field">
+          <span>Primary Button</span>
+          <input type="color" id="ct-primary" class="color-input" value="#3b82f6">
+        </label>
+        <label class="field">
+          <span>Secondary Accent</span>
+          <input type="color" id="ct-accent" class="color-input" value="#14b8a6">
+        </label>
+        <label class="field">
+          <span>Border Color</span>
+          <input type="color" id="ct-border" class="color-input" value="#243044">
+        </label>
+        <label class="field">
+          <span>Text Size</span>
+          <select id="ct-font-size" class="input">
+            <option value="13px">13px — Compact</option>
+            <option value="14px" selected>14px — Default</option>
+            <option value="15px">15px — Large</option>
+            <option value="16px">16px — Extra Large</option>
+          </select>
+        </label>
+        <label class="field field-full">
+          <span>Corner Roundness</span>
+          <select id="ct-radius" class="input">
+            <option value="0px">0px — Sharp</option>
+            <option value="8px">8px — Subtle</option>
+            <option value="12px" selected>12px — Rounded</option>
+            <option value="18px">18px — Soft</option>
+          </select>
+        </label>
+        <div class="form-actions field-full">
+          <button type="button" class="btn btn-secondary" id="btn-reset-theme">Reset Default</button>
+          <button type="button" class="btn btn-secondary" id="btn-cancel-theme">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Custom Theme</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
