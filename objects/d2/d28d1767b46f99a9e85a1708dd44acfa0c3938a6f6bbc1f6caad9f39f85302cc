@@ -1,0 +1,48 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from backup_system.backends.base import StorageError
+from backup_system.backends.local import LocalBackend
+
+
+class LocalBackendTests(unittest.TestCase):
+    def test_round_trip_operations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            backend = LocalBackend(repo)
+            backend.check_connection()
+
+            backend.put_bytes(b"hello manifest", "snapshots/s1.json")
+            self.assertTrue(backend.exists("snapshots/s1.json"))
+            self.assertEqual(backend.get_bytes("snapshots/s1.json"), b"hello manifest")
+
+            src_file = root / "input.bin"
+            src_file.write_bytes(b"\x00\x01\x02backup-data")
+            backend.put_file(src_file, "objects/ab/abcdef")
+            self.assertTrue(backend.exists("objects/ab/abcdef"))
+
+            out_file = root / "out" / "restored.bin"
+            backend.get_file("objects/ab/abcdef", out_file)
+            self.assertEqual(out_file.read_bytes(), b"\x00\x01\x02backup-data")
+
+            self.assertEqual(backend.list_keys("objects/"), ["objects/ab/abcdef"])
+            self.assertEqual(backend.list_keys(), ["objects/ab/abcdef", "snapshots/s1.json"])
+
+            backend.delete("objects/ab/abcdef")
+            self.assertFalse(backend.exists("objects/ab/abcdef"))
+
+    def test_rejects_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = LocalBackend(Path(tmp) / "repo")
+            with self.assertRaises(StorageError):
+                backend.put_bytes(b"bad", "../escape.txt")
+            with self.assertRaises(StorageError):
+                backend.exists("../../Windows/win.ini")
+
+
+if __name__ == "__main__":
+    unittest.main()
