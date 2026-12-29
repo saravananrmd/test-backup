@@ -1,0 +1,1823 @@
+"use strict";
+
+(() => {
+  const state = {
+    overview: null,
+    selectedTargets: new Set(),
+    pollTimer: null,
+    configExample: "",
+    configMode: "visual",
+    configModel: null,
+    activeTab: "overview",
+  };
+
+  const TAB_META = {
+    overview: ["Overview", "Incremental backups, targets, and live job status."],
+    snapshots: ["Snapshots", "Browse, verify, and restore point-in-time snapshots."],
+    schedule: ["Schedule", "Manage Windows Task Scheduler automation."],
+    config: ["Configuration", "Edit and validate config.toml directly in the browser."],
+    logs: ["Logs", "Inspect recent backup log entries."],
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, props = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (k === "className") node.className = v;
+      else if (k === "textContent") node.textContent = v;
+      else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+    }
+    for (const child of children) {
+      if (child === null || child === undefined) continue;
+      node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return node;
+  }
+
+  function formatBytes(bytes) {
+    let val = Number(bytes || 0);
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    for (const unit of units) {
+      if (val < 1024 || unit === "TB") {
+        return unit === "B" ? `${Math.round(val)} B` : `${val.toFixed(1)} ${unit}`;
+      }
+      val /= 1024;
+    }
+    return `${bytes} B`;
+  }
+
+  function toast(message, kind = "info") {
+    const node = el("div", { className: `toast ${kind}`, textContent: message });
+    $("toast-container").appendChild(node);
+    setTimeout(() => node.remove(), 4200);
+  }
+
+  async function api(path, options = {}) {
+    const init = {
+      method: options.method || "GET",
+      headers: { ...(options.headers || {}) },
+    };
+    if (options.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(options.body);
+    }
+    let resp;
+    try {
+      resp = await fetch(path, init);
+    } catch (err) {
+      throw new Error(
+        "Cannot reach the local server (http://127.0.0.1:8765). Start start_web_ui.cmd and keep its window open, then refresh."
+      );
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `Request failed (${resp.status})`);
+    }
+    return data;
+  }
+
+  function switchTab(tab) {
+    state.activeTab = tab;
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === tab);
+    });
+    document.querySelectorAll(".tab-panel").forEach((panel) => {
+      panel.classList.toggle("active", panel.id === `tab-${tab}`);
+    });
+    const [title, subtitle] = TAB_META[tab] || TAB_META.overview;
+    $("page-title").textContent = title;
+    $("page-subtitle").textContent = subtitle;
+
+    if (tab === "snapshots") loadSnapshots();
+    else if (tab === "schedule") loadSchedule();
+    else if (tab === "config") loadConfig();
+    else if (tab === "logs") loadLogs();
+  }
+
+  function renderBanner(overview) {
+    const banner = $("config-banner");
+    const text = $("config-banner-text");
+    const btn = $("btn-banner-setup");
+    if (!overview.config_exists) {
+      banner.classList.remove("hidden");
+      text.textContent = "config.toml does not exist yet. Click Open Setup to browse and save your folders.";
+      btn.classList.remove("hidden");
+      return;
+    }
+    if (overview.config_error) {
+      banner.classList.remove("hidden");
+      text.textContent = `Configuration error: ${overview.config_error}`;
+      btn.classList.remove("hidden");
+      return;
+    }
+    banner.classList.add("hidden");
+    btn.classList.add("hidden");
+  }
+
+  function renderOverview(overview) {
+    state.overview = overview;
+    $("app-version").textContent = `v${overview.version}`;
+    $("sidebar-config-path").textContent = overview.config_path;
+    renderBanner(overview);
+    if (overview.backup && $("opt-compress")) {
+      $("opt-compress").checked = Boolean(overview.backup.compression);
+    }
+
+    const sources = overview.sources || [];
+    const targets = overview.targets || [];
+    const enabledTargets = targets.filter((t) => t.enabled);
+    const readyTargets = enabledTargets.filter((t) => t.status === "ready");
+    const missingSources = sources.filter((s) => !s.exists).length;
+
+    $("kpi-sources").textContent = String(sources.length);
+    $("kpi-sources-meta").textContent = missingSources
+      ? `${missingSources} missing path(s)`
+      : "All sources accessible";
+
+    $("kpi-targets").textContent = `${readyTargets.length}/${enabledTargets.length}`;
+    $("kpi-targets-meta").textContent = `${targets.length} total configured`;
+
+    const withLatest = targets
+      .filter((t) => t.latest_snapshot)
+      .sort((a, b) => b.latest_snapshot.created_at.localeCompare(a.latest_snapshot.created_at));
+    if (withLatest.length > 0) {
+      const snap = withLatest[0].latest_snapshot;
+      $("kpi-latest").textContent = snap.snapshot_id;
+      $("kpi-latest-meta").textContent = `${withLatest[0].name} • ${snap.created_at}`;
+      $("kpi-bytes").textContent = formatBytes(snap.total_bytes);
+      $("kpi-files-meta").textContent = `${snap.total_files} file(s) in latest`;
+    } else {
+      $("kpi-latest").textContent = "None";
+      $("kpi-latest-meta").textContent = "No snapshots yet";
+      $("kpi-bytes").textContent = "0 B";
+      $("kpi-files-meta").textContent = "0 files in latest";
+    }
+
+    // Target selector chips
+    const selector = $("target-selector");
+    selector.innerHTML = "";
+    const validEnabled = new Set(enabledTargets.map((t) => t.name));
+    if (state.selectedTargets.size === 0) {
+      validEnabled.forEach((name) => state.selectedTargets.add(name));
+    } else {
+      for (const name of Array.from(state.selectedTargets)) {
+        if (!validEnabled.has(name)) state.selectedTargets.delete(name);
+      }
+    }
+    if (enabledTargets.length === 0) {
+      selector.appendChild(el("div", { className: "empty-state", textContent: "No enabled targets configured." }));
+    } else {
+      for (const t of enabledTargets) {
+        const checkbox = el("input", { type: "checkbox" });
+        checkbox.checked = state.selectedTargets.has(t.name);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) state.selectedTargets.add(t.name);
+          else state.selectedTargets.delete(t.name);
+        });
+        selector.appendChild(
+          el("label", { className: "chip" }, [checkbox, `${t.name} (${t.type})`])
+        );
+      }
+    }
+
+    // Snapshot filter dropdown
+    const filter = $("snapshot-target-filter");
+    const prevVal = filter.value;
+    filter.innerHTML = "";
+    filter.appendChild(el("option", { value: "", textContent: "All enabled targets" }));
+    for (const t of enabledTargets) {
+      filter.appendChild(el("option", { value: t.name, textContent: `${t.name} (${t.type})` }));
+    }
+    if ([...filter.options].some((o) => o.value === prevVal)) filter.value = prevVal;
+
+    // Sources list
+    const srcList = $("sources-list");
+    srcList.innerHTML = "";
+    if (sources.length === 0) {
+      srcList.appendChild(el("div", { className: "empty-state", textContent: "No source folders configured." }));
+    } else {
+      for (const s of sources) {
+        const badge = el("span", {
+          className: `badge ${s.exists ? "badge-ok" : "badge-error"}`,
+          textContent: s.exists ? "OK" : "Missing",
+        });
+        srcList.appendChild(
+          el("div", { className: "list-item" }, [
+            el("div", {}, [
+              el("div", { className: "list-title" }, [s.name]),
+              el("div", { className: "list-sub", textContent: s.path }),
+            ]),
+            badge,
+          ])
+        );
+      }
+    }
+
+    // Targets list
+    const tgtList = $("targets-list");
+    tgtList.innerHTML = "";
+    if (targets.length === 0) {
+      tgtList.appendChild(el("div", { className: "empty-state", textContent: "No backup targets configured." }));
+    } else {
+      for (const t of targets) {
+        const cls =
+          t.status === "ready" ? "badge-ok" : t.status === "disabled" ? "badge-neutral" : "badge-error";
+        const subText = t.error ? `${t.location} — ${t.error}` : t.location;
+        const actions = [el("span", { className: `badge ${cls}`, textContent: t.status })];
+        if (t.enabled && t.status === "ready" && t.latest_snapshot) {
+          actions.push(
+            el("button", {
+              type: "button",
+              className: "btn btn-secondary btn-sm",
+              textContent: "Restore",
+              onclick: () => openRestoreModal(t.name, t.latest_snapshot.snapshot_id),
+            })
+          );
+        }
+        tgtList.appendChild(
+          el("div", { className: "list-item" }, [
+            el("div", {}, [
+              el("div", { className: "list-title" }, [
+                t.name,
+                el("span", { className: "badge badge-neutral", textContent: t.type }),
+              ]),
+              el("div", { className: "list-sub", textContent: subText }),
+            ]),
+            el("div", { className: "inline-controls" }, actions),
+          ])
+        );
+      }
+    }
+
+    renderJob(overview.job);
+  }
+
+  function formatDuration(seconds) {
+    if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "";
+    const s = Math.max(0, Math.round(seconds));
+    if (s < 60) return `ETA ${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m < 60) return `ETA ${m}m ${rem}s`;
+    const h = Math.floor(m / 60);
+    return `ETA ${h}h ${m % 60}m`;
+  }
+
+  function formatPhaseLabel(p) {
+    const map = {
+      starting: "Starting...",
+      connecting: "Connecting to target",
+      loading_manifest: "Reading previous snapshot",
+      scanning: "Scanning source folders",
+      backing_up: "Backing up files",
+      finalizing: "Saving snapshot manifest",
+      restoring: "Restoring files",
+      verifying: "Verifying objects",
+      done: "Completed",
+      error: "Finished with errors",
+      idle: "Idle",
+    };
+    const base = map[p.phase] || p.phase || "Working";
+    if (p.target && p.target_total > 1) {
+      return `Target ${p.target_index}/${p.target_total} (${p.target}) — ${base}`;
+    }
+    if (p.target && p.phase !== "done") {
+      return `${p.target} — ${base}`;
+    }
+    return base;
+  }
+
+  function renderJob(job) {
+    if (!job) return;
+    const isRunning = job.status === "running";
+    const progress = job.progress || {};
+    const pct = Math.max(0, Math.min(100, Number(progress.percent || 0)));
+    const pctLabel = `${Math.round(pct)}%`;
+
+    const pill = $("job-pill");
+    pill.className = `status-pill ${isRunning ? "running" : job.status === "error" ? "error" : ""}`;
+    $("job-pill-text").textContent = isRunning
+      ? `${job.action || "Working"} ${pctLabel}`
+      : job.status === "error"
+      ? "Last job had errors"
+      : "Idle";
+
+    document.title = isRunning ? `${pctLabel} • Automated Backup System` : "Automated Backup System";
+
+    $("btn-run-backup").disabled = isRunning;
+    $("btn-dry-run").disabled = isRunning;
+
+    const panel = $("job-progress-panel");
+    const showProgress =
+      isRunning ||
+      job.status === "done" ||
+      (job.status === "error" && (progress.files_total > 0 || pct > 0));
+    panel.classList.toggle("hidden", !showProgress);
+
+    if (showProgress) {
+      const fill = $("progress-fill");
+      const pctEl = $("progress-percent");
+      const track = $("progress-track");
+      const displayPct = job.status === "done" ? 100 : pct;
+
+      fill.style.width = `${displayPct}%`;
+      fill.className = `progress-fill ${isRunning ? "running" : job.status === "done" ? "done" : "error"}`;
+      pctEl.textContent = `${Math.round(displayPct)}%`;
+      pctEl.className = `progress-percent ${isRunning ? "" : job.status === "done" ? "done" : "error"}`;
+      track.setAttribute("aria-valuenow", String(Math.round(displayPct)));
+
+      $("progress-phase").textContent = formatPhaseLabel(progress);
+      $("progress-files").textContent =
+        progress.files_total > 0 ? `Files: ${progress.files_done} / ${progress.files_total}` : "Scanning files...";
+      $("progress-bytes").textContent =
+        progress.bytes_total > 0
+          ? `Data: ${formatBytes(progress.bytes_done)} / ${formatBytes(progress.bytes_total)}`
+          : "";
+      $("progress-speed").textContent =
+        isRunning && progress.speed_bps > 0 ? `${formatBytes(progress.speed_bps)}/s` : "";
+      $("progress-eta").textContent =
+        isRunning && progress.eta_seconds !== null && progress.eta_seconds !== undefined
+          ? formatDuration(progress.eta_seconds)
+          : "";
+      $("progress-file").textContent = isRunning ? (progress.current_file || "") : "";
+    }
+
+    const badge = $("job-status-badge");
+    badge.textContent = job.action ? `${job.action}: ${job.status}` : job.status;
+    badge.className = `badge ${
+      isRunning ? "badge-info" : job.status === "done" ? "badge-ok" : job.status === "error" ? "badge-error" : "badge-neutral"
+    }`;
+
+    $("job-summary").textContent = job.summary || (isRunning ? `Running ${job.action}...` : "No job has been run in this session yet.");
+
+    const resultsBox = $("job-results");
+    resultsBox.innerHTML = "";
+    for (const r of job.results || []) {
+      const lines = [];
+      if (r.fatal_error || r.error) {
+        lines.push(`Error: ${r.fatal_error || r.error}`);
+      } else if (job.action === "backup" || job.action === "dry-run") {
+        lines.push(`Snapshot: ${r.snapshot_id || "-"}`);
+        lines.push(`+${r.new_files} new, ~${r.modified_files} mod, =${r.unchanged_files} same, -${r.deleted_files} del`);
+        const savedNote = r.saved_bytes > 0 ? ` • saved ${formatBytes(r.saved_bytes)}` : "";
+        lines.push(`Uploaded ${r.uploaded_objects} obj (${formatBytes(r.uploaded_bytes)}${savedNote}), dedup ${r.deduplicated_objects}`);
+      } else if (job.action === "verify") {
+        lines.push(`Checked ${r.checked_objects} objects (${r.deep_check ? "deep SHA-256" : "existence"})`);
+        lines.push(`${(r.missing_objects || []).length} missing, ${(r.corrupted_objects || []).length} corrupted`);
+      } else if (job.action === "restore") {
+        lines.push(`Restored ${r.restored_files} file(s) (${formatBytes(r.restored_bytes)})`);
+        lines.push(`Skipped ${r.skipped_files} existing -> ${r.destination}`);
+      } else if (job.action === "gdrive-login") {
+        lines.push(`Token saved: ${r.token_file || "-"}`);
+      }
+      resultsBox.appendChild(
+        el("div", { className: "result-card" }, [
+          el("strong", { textContent: r.target_name || "Target" }),
+          ...lines.map((line) => el("div", { textContent: line })),
+        ])
+      );
+    }
+
+    const consoleEl = $("job-console");
+    if (job.logs && job.logs.length > 0) {
+      consoleEl.textContent = job.logs.join("\n");
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+    } else if (!isRunning) {
+      consoleEl.textContent = job.error ? job.error : 'Ready. Click "Run Backup" or "Dry Run" to start.';
+    }
+
+    if (isRunning && !state.pollTimer) {
+      state.pollTimer = setInterval(pollJob, 450);
+    } else if (!isRunning && state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  async function pollJob() {
+    try {
+      const job = await api("/api/job");
+      renderJob(job);
+      if (job.status !== "running") {
+        toast(job.summary || "Job finished.", job.status === "error" ? "error" : "ok");
+        await loadOverview();
+        if (state.activeTab === "snapshots") await loadSnapshots();
+        if (state.activeTab === "logs") await loadLogs();
+        if (state.activeTab === "config" && job.action === "gdrive-login") renderVisualConfigTargets();
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  async function loadOverview() {
+    try {
+      const data = await api("/api/overview");
+      renderOverview(data);
+    } catch (err) {
+      toast(`Failed to load overview: ${err.message}`, "error");
+    }
+  }
+
+  async function startBackup(dryRun) {
+    const selected = Array.from(state.selectedTargets);
+    if (selected.length === 0) {
+      toast("Select at least one enabled target first.", "error");
+      return;
+    }
+    try {
+      await api("/api/backup", {
+        method: "POST",
+        body: {
+          targets: selected,
+          dry_run: dryRun,
+          force_hash: $("opt-force-hash").checked,
+          compression: $("opt-compress").checked,
+        },
+      });
+      switchTab("overview");
+      toast(dryRun ? "Dry run started." : "Backup started.", "info");
+      pollJob();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function loadSnapshots() {
+    const container = $("snapshots-container");
+    container.innerHTML = "";
+    container.appendChild(el("div", { className: "empty-state", textContent: "Loading snapshots..." }));
+    try {
+      const filter = $("snapshot-target-filter").value;
+      const qs = filter ? `?target=${encodeURIComponent(filter)}` : "";
+      const data = await api(`/api/snapshots${qs}`);
+      container.innerHTML = "";
+      if (!data.targets || data.targets.length === 0) {
+        container.appendChild(el("div", { className: "empty-state", textContent: "No enabled targets found." }));
+        return;
+      }
+      for (const group of data.targets) {
+        const wrap = el("div", { className: "table-wrap" });
+        wrap.appendChild(
+          el("div", { className: "table-heading" }, [
+            el("span", { textContent: `${group.target} (${group.type})` }),
+            el("span", {
+              className: "badge badge-neutral",
+              textContent: `${group.snapshots.length} snapshot(s)`,
+            }),
+          ])
+        );
+        if (group.error) {
+          wrap.appendChild(el("div", { className: "banner banner-error", textContent: group.error }));
+          container.appendChild(wrap);
+          continue;
+        }
+        if (group.snapshots.length === 0) {
+          wrap.appendChild(el("div", { className: "empty-state", textContent: "No snapshots yet." }));
+          container.appendChild(wrap);
+          continue;
+        }
+        const tbody = el("tbody");
+        for (const s of group.snapshots) {
+          tbody.appendChild(
+            el("tr", {}, [
+              el("td", { className: "mono", textContent: s.snapshot_id }),
+              el("td", { textContent: s.created_at }),
+              el("td", { textContent: String(s.total_files) }),
+              el("td", { textContent: formatBytes(s.total_bytes) }),
+              el("td", {}, [
+                el("div", { className: "inline-controls" }, [
+                  el("button", {
+                    className: "btn btn-secondary btn-sm",
+                    textContent: "Verify",
+                    onclick: () => runVerify(group.target, s.snapshot_id, false),
+                  }),
+                  el("button", {
+                    className: "btn btn-secondary btn-sm",
+                    textContent: "Deep Verify",
+                    onclick: () => runVerify(group.target, s.snapshot_id, true),
+                  }),
+                  el("button", {
+                    className: "btn btn-primary btn-sm",
+                    textContent: "Restore",
+                    onclick: () => openRestoreModal(group.target, s.snapshot_id),
+                  }),
+                ]),
+              ]),
+            ])
+          );
+        }
+        wrap.appendChild(
+          el("table", {}, [
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", { textContent: "Snapshot ID" }),
+                el("th", { textContent: "Created (UTC)" }),
+                el("th", { textContent: "Files" }),
+                el("th", { textContent: "Size" }),
+                el("th", { textContent: "Actions" }),
+              ]),
+            ]),
+            tbody,
+          ])
+        );
+        container.appendChild(wrap);
+      }
+    } catch (err) {
+      container.innerHTML = "";
+      container.appendChild(el("div", { className: "banner banner-error", textContent: err.message }));
+    }
+  }
+
+  async function runVerify(target, snapshot, deep) {
+    try {
+      await api("/api/verify", { method: "POST", body: { target, snapshot, deep } });
+      switchTab("overview");
+      toast(`Started ${deep ? "deep " : ""}verification for ${target}.`, "info");
+      pollJob();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  const CUSTOM_THEME_VARS = [
+    ["--bg", "ct-bg"],
+    ["--surface", "ct-surface"],
+    ["--sidebar-bg", "ct-sidebar"],
+    ["--section-bg", "ct-sidebar"],
+    ["--text", "ct-text"],
+    ["--primary", "ct-primary"],
+    ["--accent", "ct-accent"],
+    ["--border", "ct-border"],
+    ["--font-size", "ct-font-size"],
+    ["--radius", "ct-radius"],
+  ];
+
+  function clearInlineThemeVars() {
+    const style = document.documentElement.style;
+    for (const [cssVar] of CUSTOM_THEME_VARS) {
+      style.removeProperty(cssVar);
+    }
+    style.removeProperty("--primary-hover");
+    style.removeProperty("--surface-2");
+    style.removeProperty("--input-bg");
+    style.removeProperty("--primary-soft");
+    style.removeProperty("--primary-border");
+    style.removeProperty("--nav-active-text");
+    style.removeProperty("--radius-sm");
+  }
+
+  function applyCustomThemeObject(obj) {
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty("--bg", obj.bg || "#0b1120");
+    rootStyle.setProperty("--surface", obj.surface || "#111827");
+    rootStyle.setProperty("--surface-2", obj.surface || "#172033");
+    rootStyle.setProperty("--sidebar-bg", obj.sidebar || "#0d1424");
+    rootStyle.setProperty("--section-bg", obj.sidebar || "#0d1424");
+    rootStyle.setProperty("--input-bg", obj.bg || "#0a101d");
+    rootStyle.setProperty("--text", obj.text || "#e5edf7");
+    rootStyle.setProperty("--primary", obj.primary || "#3b82f6");
+    rootStyle.setProperty("--primary-hover", obj.primary || "#2563eb");
+    rootStyle.setProperty("--primary-soft", `${obj.primary || "#3b82f6"}24`);
+    rootStyle.setProperty("--primary-border", `${obj.primary || "#3b82f6"}66`);
+    rootStyle.setProperty("--nav-active-text", obj.text || "#dbeafe");
+    rootStyle.setProperty("--accent", obj.accent || "#14b8a6");
+    rootStyle.setProperty("--border", obj.border || "#243044");
+    rootStyle.setProperty("--font-size", obj.fontSize || "14px");
+    const rad = obj.radius || "12px";
+    rootStyle.setProperty("--radius", rad);
+    const numRad = parseInt(rad, 10) || 0;
+    rootStyle.setProperty("--radius-sm", `${Math.max(0, Math.round(numRad * 0.67))}px`);
+  }
+
+  function readCustomThemeFromStorage() {
+    try {
+      const raw = localStorage.getItem("backup_ui_custom_theme");
+      return raw ? JSON.parse(raw) : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function readCustomThemeFromForm() {
+    return {
+      bg: $("ct-bg").value,
+      surface: $("ct-surface").value,
+      sidebar: $("ct-sidebar").value,
+      text: $("ct-text").value,
+      primary: $("ct-primary").value,
+      accent: $("ct-accent").value,
+      border: $("ct-border").value,
+      fontSize: $("ct-font-size").value,
+      radius: $("ct-radius").value,
+    };
+  }
+
+  function rgbToHex(val, fallback) {
+    if (!val) return fallback;
+    const s = val.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(s)) return s;
+    const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    if (!m) return fallback;
+    const hex = (n) => Number(n).toString(16).padStart(2, "0");
+    return `#${hex(m[1])}${hex(m[2])}${hex(m[3])}`;
+  }
+
+  function applyTheme(theme) {
+    const valid = new Set(["slate", "light", "ocean", "emerald", "sunset", "custom"]);
+    const chosen = valid.has(theme) ? theme : "slate";
+    document.documentElement.setAttribute("data-theme", chosen);
+    if (chosen === "custom") {
+      const savedCustom = readCustomThemeFromStorage();
+      if (savedCustom) applyCustomThemeObject(savedCustom);
+    } else {
+      clearInlineThemeVars();
+    }
+    const select = $("theme-select");
+    if (select) select.value = chosen;
+    try {
+      localStorage.setItem("backup_ui_theme", chosen);
+    } catch (err) {
+      // Ignore storage failures
+    }
+  }
+
+  function initTheme() {
+    let saved = "slate";
+    try {
+      saved = localStorage.getItem("backup_ui_theme") || "slate";
+    } catch (err) {
+      saved = "slate";
+    }
+    applyTheme(saved);
+  }
+
+  let _prevThemeBeforeModal = "slate";
+  function openThemeModal() {
+    _prevThemeBeforeModal = $("theme-select").value || "slate";
+    const computed = getComputedStyle(document.documentElement);
+    const saved = readCustomThemeFromStorage();
+    $("ct-bg").value = (saved && _prevThemeBeforeModal === "custom" ? saved.bg : null) || rgbToHex(computed.getPropertyValue("--bg"), "#0b1120");
+    $("ct-surface").value = (saved && _prevThemeBeforeModal === "custom" ? saved.surface : null) || rgbToHex(computed.getPropertyValue("--surface"), "#111827");
+    $("ct-sidebar").value = (saved && _prevThemeBeforeModal === "custom" ? saved.sidebar : null) || rgbToHex(computed.getPropertyValue("--sidebar-bg"), "#0d1424");
+    $("ct-text").value = (saved && _prevThemeBeforeModal === "custom" ? saved.text : null) || rgbToHex(computed.getPropertyValue("--text"), "#e5edf7");
+    $("ct-primary").value = (saved && _prevThemeBeforeModal === "custom" ? saved.primary : null) || rgbToHex(computed.getPropertyValue("--primary"), "#3b82f6");
+    $("ct-accent").value = (saved && _prevThemeBeforeModal === "custom" ? saved.accent : null) || rgbToHex(computed.getPropertyValue("--accent"), "#14b8a6");
+    $("ct-border").value = (saved && _prevThemeBeforeModal === "custom" ? saved.border : null) || rgbToHex(computed.getPropertyValue("--border"), "#243044");
+    $("ct-font-size").value = (saved && saved.fontSize) || "14px";
+    $("ct-radius").value = (saved && saved.radius) || "12px";
+    $("theme-modal").classList.remove("hidden");
+  }
+
+  function closeThemeModal(revert) {
+    $("theme-modal").classList.add("hidden");
+    if (revert) applyTheme(_prevThemeBeforeModal);
+  }
+
+  async function loadRestoreSnapshots(targetName, preferredSnapshot) {
+    const snapSelect = $("restore-snapshot");
+    snapSelect.innerHTML = "";
+    snapSelect.appendChild(el("option", { value: "latest", textContent: "Latest Snapshot" }));
+    if (!targetName) return;
+    try {
+      const data = await api(`/api/snapshots?target=${encodeURIComponent(targetName)}`);
+      const group = (data.targets || [])[0];
+      if (group && Array.isArray(group.snapshots)) {
+        for (const s of group.snapshots) {
+          snapSelect.appendChild(
+            el("option", {
+              value: s.snapshot_id,
+              textContent: `${s.snapshot_id} (${s.created_at}, ${s.total_files} files, ${formatBytes(s.total_bytes)})`,
+            })
+          );
+        }
+      }
+      if (preferredSnapshot && [...snapSelect.options].some((o) => o.value === preferredSnapshot)) {
+        snapSelect.value = preferredSnapshot;
+      }
+    } catch (err) {
+      // Keep default Latest Snapshot option
+    }
+  }
+
+  async function loadRestoreQuickPicks() {
+    const box = $("restore-quick-picks");
+    box.innerHTML = "";
+    try {
+      const data = await api("/api/drives");
+      const drives = data.drives || [];
+      for (const drive of drives) {
+        const clean = drive.endsWith("\\") || drive.endsWith("/") ? drive : `${drive}\\`;
+        const suggestion = `${clean}RestoredBackup`;
+        box.appendChild(
+          el("button", {
+            type: "button",
+            className: "quick-pick-btn",
+            textContent: suggestion,
+            onclick: () => {
+              $("restore-dest").value = suggestion;
+              toast(`Restore location set to ${suggestion}`, "info");
+            },
+          })
+        );
+      }
+    } catch (err) {
+      // Quick picks are optional
+    }
+  }
+
+  async function openRestoreModal(target, snapshotId) {
+    const enabledTargets = ((state.overview && state.overview.targets) || []).filter((t) => t.enabled);
+    if (enabledTargets.length === 0) {
+      toast("Configure and enable at least one backup destination first.", "error");
+      return;
+    }
+
+    const targetSelect = $("restore-target");
+    targetSelect.innerHTML = "";
+    for (const t of enabledTargets) {
+      targetSelect.appendChild(
+        el("option", { value: t.name, textContent: `${t.name} (${t.type})` })
+      );
+    }
+    const chosenTarget = target && enabledTargets.some((t) => t.name === target)
+      ? target
+      : enabledTargets[0].name;
+    targetSelect.value = chosenTarget;
+
+    $("restore-subtitle").textContent = "Pick a backup location, snapshot, and folder to restore into.";
+    $("restore-path").value = "";
+    $("restore-overwrite").checked = false;
+    $("restore-modal").classList.remove("hidden");
+
+    await Promise.all([
+      loadRestoreSnapshots(chosenTarget, snapshotId || "latest"),
+      loadRestoreQuickPicks(),
+    ]);
+  }
+
+  function closeRestoreModal() {
+    $("restore-modal").classList.add("hidden");
+  }
+
+  function updateScheduleFields() {
+    const freq = $("sched-frequency").value;
+    $("field-sched-time").classList.toggle("hidden", freq === "onlogon");
+    $("field-sched-day").classList.toggle("hidden", freq !== "weekly");
+    $("field-sched-interval").classList.toggle("hidden", freq !== "hourly");
+  }
+
+  function collectSchedulePayload(action, dryRun = false) {
+    return {
+      action,
+      dry_run: dryRun,
+      task_name: $("sched-task-name").value.trim(),
+      frequency: $("sched-frequency").value,
+      time: $("sched-time").value,
+      day_of_week: $("sched-day").value,
+      interval_hours: Number($("sched-interval").value || 1),
+      run_highest: $("sched-highest").checked,
+    };
+  }
+
+  async function loadSchedule() {
+    try {
+      const data = await api("/api/schedule");
+      const cfg = data.config || {};
+      $("sched-task-name").value = cfg.task_name || "AutomatedBackupSystem";
+      $("sched-frequency").value = cfg.frequency || "daily";
+      $("sched-time").value = cfg.time || "02:00";
+      $("sched-day").value = cfg.day_of_week || "SUN";
+      $("sched-interval").value = String(cfg.interval_hours || 1);
+      $("sched-highest").checked = Boolean(cfg.run_highest);
+      updateScheduleFields();
+
+      const badge = $("sched-badge");
+      if (!data.supported) {
+        badge.textContent = "Unsupported OS";
+        badge.className = "badge badge-warn";
+      } else if (data.installed) {
+        badge.textContent = "Installed";
+        badge.className = "badge badge-ok";
+      } else {
+        badge.textContent = "Not Installed";
+        badge.className = "badge badge-neutral";
+      }
+      $("btn-sched-run").disabled = !data.installed;
+      $("btn-sched-remove").disabled = !data.installed;
+      $("sched-output").textContent = data.output || "No task output.";
+    } catch (err) {
+      $("sched-output").textContent = err.message;
+    }
+  }
+
+  async function submitSchedule(action, dryRun = false) {
+    try {
+      const res = await api("/api/schedule", {
+        method: "POST",
+        body: collectSchedulePayload(action, dryRun),
+      });
+      if (dryRun) {
+        $("sched-output").textContent = [
+          `Runner script: ${res.script_path}`,
+          "",
+          "--- Script Content ---",
+          res.script_content.trimEnd(),
+          "",
+          "--- schtasks Command ---",
+          res.command,
+        ].join("\n");
+        toast("Generated schedule preview.", "info");
+      } else {
+        $("sched-output").textContent = [res.output || "Success.", res.command || ""].filter(Boolean).join("\n\n");
+        toast(`Schedule ${action} succeeded.`, "ok");
+        await loadSchedule();
+      }
+    } catch (err) {
+      const msg = String(err.message || "Unknown error").replace(/^ERROR:\s*/i, "");
+      $("sched-output").textContent = `ERROR: ${msg}`;
+      toast(msg, "error");
+    }
+  }
+
+  function folderBasename(rawPath) {
+    if (!rawPath) return "";
+    const cleaned = rawPath.replace(/[\\/]+$/, "");
+    const parts = cleaned.split(/[\\/]/);
+    return (parts[parts.length - 1] || "").replace(/[^A-Za-z0-9._-]+/g, "_").toLowerCase();
+  }
+
+  async function browseForInput(inputEl, buttonEl, title, onSelected) {
+    const origText = buttonEl.textContent;
+    buttonEl.disabled = true;
+    buttonEl.textContent = "Opening...";
+    try {
+      const res = await api("/api/browse-folder", {
+        method: "POST",
+        body: { initial_dir: inputEl.value.trim(), title },
+      });
+      if (res.path) {
+        inputEl.value = res.path;
+        if (typeof onSelected === "function") onSelected(res.path);
+        toast("Folder selected.", "ok");
+      }
+    } catch (err) {
+      toast(`Folder picker failed: ${err.message}`, "error");
+    } finally {
+      buttonEl.disabled = false;
+      buttonEl.textContent = origText;
+    }
+  }
+
+  async function browseFileForInput(inputEl, buttonEl, title, onSelected) {
+    const origText = buttonEl.textContent;
+    buttonEl.disabled = true;
+    buttonEl.textContent = "Opening...";
+    try {
+      const res = await api("/api/browse-file", {
+        method: "POST",
+        body: { initial_dir: inputEl.value.trim(), title },
+      });
+      if (res.path) {
+        inputEl.value = res.path;
+        if (typeof onSelected === "function") onSelected(res.path);
+        toast("JSON file selected.", "ok");
+      }
+    } catch (err) {
+      toast(`File picker failed: ${err.message}`, "error");
+    } finally {
+      buttonEl.disabled = false;
+      buttonEl.textContent = origText;
+    }
+  }
+
+  function makeBrowseFileField(label, targetObj, key, placeholder, title, onAfterPick) {
+    const input = el("input", {
+      type: "text",
+      className: "input",
+      placeholder,
+      value: targetObj[key] || "",
+    });
+    input.addEventListener("input", () => {
+      targetObj[key] = input.value;
+    });
+    input.addEventListener("change", () => {
+      if (typeof onAfterPick === "function") onAfterPick(input.value);
+    });
+    const btn = el("button", {
+      type: "button",
+      className: "btn btn-secondary btn-sm",
+      textContent: "Browse...",
+    });
+    btn.addEventListener("click", () =>
+      browseFileForInput(input, btn, title, (chosen) => {
+        targetObj[key] = chosen;
+        if (typeof onAfterPick === "function") onAfterPick(chosen);
+      })
+    );
+    return el("label", { className: "field field-full" }, [
+      el("span", { textContent: label }),
+      el("div", { className: "input-with-btn" }, [input, btn]),
+    ]);
+  }
+
+  function setConfigMode(mode) {
+    state.configMode = mode;
+    const isVisual = mode === "visual";
+    $("btn-mode-visual").classList.toggle("active", isVisual);
+    $("btn-mode-raw").classList.toggle("active", !isVisual);
+    $("config-visual-pane").classList.toggle("hidden", !isVisual);
+    $("config-raw-pane").classList.toggle("hidden", isVisual);
+    $("btn-load-example").classList.toggle("hidden", isVisual);
+    $("btn-save-config").textContent = isVisual ? "Save Configuration" : "Validate & Save TOML";
+  }
+
+  function renderVisualConfigSources() {
+    const list = $("cfg-sources-list");
+    list.innerHTML = "";
+    const sources = state.configModel.sources;
+    if (!sources.length) {
+      list.appendChild(el("div", { className: "empty-state", textContent: "No source folders yet. Click '+ Add Source Folder'." }));
+      return;
+    }
+    sources.forEach((src, idx) => {
+      const nameInput = el("input", {
+        type: "text",
+        className: "input",
+        placeholder: "e.g. documents",
+        value: src.name || "",
+      });
+      nameInput.addEventListener("input", () => {
+        src.name = nameInput.value;
+      });
+
+      const pathInput = el("input", {
+        type: "text",
+        className: "input",
+        placeholder: "C:\\Users\\You\\Documents",
+        value: src.path || "",
+      });
+      pathInput.addEventListener("input", () => {
+        src.path = pathInput.value;
+      });
+
+      const browseBtn = el("button", {
+        type: "button",
+        className: "btn btn-secondary btn-sm",
+        textContent: "Browse...",
+      });
+      browseBtn.addEventListener("click", () =>
+        browseForInput(pathInput, browseBtn, "Select Source Folder to Back Up", (chosen) => {
+          src.path = chosen;
+          if (!src.name.trim()) {
+            const guessed = folderBasename(chosen);
+            src.name = guessed || `source_${idx + 1}`;
+            nameInput.value = src.name;
+          }
+        })
+      );
+
+      const excludeInput = el("input", {
+        type: "text",
+        className: "input",
+        placeholder: "Optional excludes for this folder (comma-separated, e.g. *.log, cache/)",
+        value: Array.isArray(src.exclude) ? src.exclude.join(", ") : "",
+      });
+      excludeInput.addEventListener("input", () => {
+        src.exclude = excludeInput.value
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean);
+      });
+
+      const removeBtn = el("button", {
+        type: "button",
+        className: "btn btn-danger btn-sm",
+        textContent: "Remove",
+      });
+      removeBtn.addEventListener("click", () => {
+        sources.splice(idx, 1);
+        renderVisualConfigSources();
+      });
+
+      list.appendChild(
+        el("div", { className: "config-item-card" }, [
+          el("div", { className: "config-item-top" }, [
+            el("strong", { textContent: `Source #${idx + 1}` }),
+            removeBtn,
+          ]),
+          el("div", { className: "form-grid" }, [
+            el("label", { className: "field" }, [el("span", { textContent: "Source Name" }), nameInput]),
+            el("label", { className: "field" }, [
+              el("span", { textContent: "Folder Path" }),
+              el("div", { className: "input-with-btn" }, [pathInput, browseBtn]),
+            ]),
+            el("label", { className: "field field-full" }, [
+              el("span", { textContent: "Per-Folder Exclude Patterns (Optional)" }),
+              excludeInput,
+            ]),
+          ]),
+        ])
+      );
+    });
+  }
+
+  function makeTargetTextField(label, targetObj, key, placeholder = "", fullWidth = false) {
+    const input = el("input", {
+      type: "text",
+      className: "input",
+      placeholder,
+      value: targetObj[key] || "",
+    });
+    input.addEventListener("input", () => {
+      targetObj[key] = input.value;
+    });
+    return el("label", { className: fullWidth ? "field field-full" : "field" }, [
+      el("span", { textContent: label }),
+      input,
+    ]);
+  }
+
+  function renderVisualConfigTargets() {
+    const list = $("cfg-targets-list");
+    list.innerHTML = "";
+    const targets = state.configModel.targets;
+    if (!targets.length) {
+      list.appendChild(el("div", { className: "empty-state", textContent: "No backup destinations yet. Click '+ Add Destination'." }));
+      return;
+    }
+
+    targets.forEach((tgt, idx) => {
+      const nameInput = el("input", {
+        type: "text",
+        className: "input",
+        placeholder: "e.g. local_backup",
+        value: tgt.name || "",
+      });
+      nameInput.addEventListener("input", () => {
+        tgt.name = nameInput.value;
+      });
+
+      const typeSelect = el("select", { className: "input" }, [
+        el("option", { value: "local", textContent: "Local Folder / External Drive" }),
+        el("option", { value: "gdrive", textContent: "Cloud: Google Drive" }),
+        el("option", { value: "github", textContent: "Cloud: GitHub Repository" }),
+        el("option", { value: "s3", textContent: "Cloud: S3 / Backblaze B2 / R2 / MinIO" }),
+      ]);
+      typeSelect.value = tgt.type || "local";
+      typeSelect.addEventListener("change", () => {
+        tgt.type = typeSelect.value;
+        renderVisualConfigTargets();
+      });
+
+      const enabledCheck = el("input", { type: "checkbox" });
+      enabledCheck.checked = tgt.enabled !== false;
+      enabledCheck.addEventListener("change", () => {
+        tgt.enabled = enabledCheck.checked;
+      });
+
+      const removeBtn = el("button", {
+        type: "button",
+        className: "btn btn-danger btn-sm",
+        textContent: "Remove",
+      });
+      removeBtn.addEventListener("click", () => {
+        targets.splice(idx, 1);
+        renderVisualConfigTargets();
+      });
+
+      const extraFields = [];
+      if (typeSelect.value === "local") {
+        const pathInput = el("input", {
+          type: "text",
+          className: "input",
+          placeholder: "D:\\Backups\\MyPC or C:\\Backups\\MyPC",
+          value: tgt.path || "",
+        });
+        pathInput.addEventListener("input", () => {
+          tgt.path = pathInput.value;
+        });
+        const browseBtn = el("button", {
+          type: "button",
+          className: "btn btn-secondary btn-sm",
+          textContent: "Browse...",
+        });
+        browseBtn.addEventListener("click", () =>
+          browseForInput(pathInput, browseBtn, "Select Backup Destination Folder", (chosen) => {
+            tgt.path = chosen;
+          })
+        );
+        extraFields.push(
+          el("label", { className: "field field-full" }, [
+            el("span", { textContent: "Backup Destination Folder" }),
+            el("div", { className: "input-with-btn" }, [pathInput, browseBtn]),
+          ])
+        );
+      } else if (typeSelect.value === "s3") {
+        extraFields.push(
+          makeTargetTextField("Bucket Name", tgt, "bucket", "my-backup-bucket"),
+          makeTargetTextField("Prefix (Optional)", tgt, "prefix", "windows-pc"),
+          makeTargetTextField("Region", tgt, "region", "us-east-1"),
+          makeTargetTextField("Endpoint URL (for B2/R2/MinIO)", tgt, "endpoint_url", "https://s3.us-west-004.backblazeb2.com"),
+          makeTargetTextField("Access Key Env Var", tgt, "access_key_env", "AWS_ACCESS_KEY_ID"),
+          makeTargetTextField("Secret Key Env Var", tgt, "secret_key_env", "AWS_SECRET_ACCESS_KEY")
+        );
+      } else if (typeSelect.value === "gdrive") {
+        const authMode = tgt.service_account_file && !tgt.client_secrets_file ? "service_account" : (tgt._auth_mode || "oauth");
+        tgt._auth_mode = authMode;
+
+        const folderInput = el("input", {
+          type: "text",
+          className: "input",
+          placeholder: "Paste Google Drive folder URL or Folder ID",
+          value: tgt.folder_id || "",
+        });
+        folderInput.addEventListener("input", () => {
+          tgt.folder_id = folderInput.value;
+        });
+
+        const authSelect = el("select", { className: "input" }, [
+          el("option", { value: "oauth", textContent: "OAuth Sign-In (Personal Google Account)" }),
+          el("option", { value: "service_account", textContent: "Service Account JSON Key" }),
+        ]);
+        authSelect.value = authMode;
+        authSelect.addEventListener("change", () => {
+          tgt._auth_mode = authSelect.value;
+          if (authSelect.value === "oauth") {
+            tgt.service_account_file = "";
+          } else {
+            tgt.client_secrets_file = "";
+            tgt.token_file = "";
+          }
+          renderVisualConfigTargets();
+        });
+
+        const statusBadge = el("span", { className: "badge badge-neutral", textContent: "Checking" });
+        const statusText = el("span", { className: "gdrive-status-text", textContent: "Checking Google Drive status..." });
+
+        const refreshGdriveStatus = async () => {
+          const params = new URLSearchParams({
+            target: tgt.name || "google_drive",
+            service_account_file: authSelect.value === "service_account" ? (tgt.service_account_file || "") : "",
+            client_secrets_file: authSelect.value === "oauth" ? (tgt.client_secrets_file || "") : "",
+            token_file: authSelect.value === "oauth" ? (tgt.token_file || "") : "",
+          });
+          try {
+            const st = await api(`/api/gdrive/status?${params.toString()}`);
+            if (!st.libs_installed) {
+              statusBadge.className = "badge badge-error";
+              statusBadge.textContent = "Packages Missing";
+            } else if (st.signed_in) {
+              statusBadge.className = "badge badge-ok";
+              statusBadge.textContent = authSelect.value === "service_account" ? "Key Ready" : "Signed In";
+            } else {
+              statusBadge.className = "badge badge-warn";
+              statusBadge.textContent = "Not Signed In";
+            }
+            statusText.textContent = st.message || "";
+            if (authSelect.value === "oauth" && st.token_file && !tgt.token_file) {
+              // Keep token path synced visually only if user hasn't picked one
+              statusText.dataset.tokenFile = st.token_file;
+            }
+            signOutBtn.classList.toggle("hidden", !(authSelect.value === "oauth" && st.token_exists));
+          } catch (err) {
+            statusBadge.className = "badge badge-error";
+            statusBadge.textContent = "Error";
+            statusText.textContent = err.message;
+          }
+        };
+
+        const signInBtn = el("button", {
+          type: "button",
+          className: "btn btn-primary btn-sm",
+          textContent: "Sign in with Google",
+        });
+        signInBtn.addEventListener("click", async () => {
+          signInBtn.disabled = true;
+          try {
+            const res = await api("/api/gdrive/login", {
+              method: "POST",
+              body: {
+                target: tgt.name || "google_drive",
+                client_secrets_file: tgt.client_secrets_file || "",
+                token_file: tgt.token_file || "",
+              },
+            });
+            if (res.token_file && !tgt.token_file) {
+              tgt.token_file = res.token_file;
+            }
+            statusBadge.className = "badge badge-info";
+            statusBadge.textContent = "Waiting...";
+            statusText.textContent = "Google sign-in opened in a browser tab. Complete sign-in there.";
+            toast("Opening Google sign-in page in your browser...", "info");
+            pollJob();
+          } catch (err) {
+            statusBadge.className = "badge badge-error";
+            statusBadge.textContent = "Login Error";
+            statusText.textContent = err.message;
+            toast(err.message, "error");
+          } finally {
+            signInBtn.disabled = false;
+          }
+        });
+
+        const testBtn = el("button", {
+          type: "button",
+          className: "btn btn-secondary btn-sm",
+          textContent: "Test Folder",
+        });
+        testBtn.addEventListener("click", async () => {
+          testBtn.disabled = true;
+          testBtn.textContent = "Testing...";
+          try {
+            const res = await api("/api/gdrive/test", {
+              method: "POST",
+              body: {
+                target: tgt.name || "google_drive",
+                folder_id: folderInput.value.trim() || tgt.folder_id || "",
+                service_account_file: authSelect.value === "service_account" ? (tgt.service_account_file || "") : "",
+                client_secrets_file: authSelect.value === "oauth" ? (tgt.client_secrets_file || "") : "",
+                token_file: authSelect.value === "oauth" ? (tgt.token_file || "") : "",
+              },
+            });
+            statusBadge.className = "badge badge-ok";
+            statusBadge.textContent = "Connected";
+            statusText.textContent = res.message;
+            toast(res.message, "ok");
+          } catch (err) {
+            statusBadge.className = "badge badge-error";
+            statusBadge.textContent = "Test Failed";
+            statusText.textContent = err.message;
+            toast(err.message, "error");
+          } finally {
+            testBtn.disabled = false;
+            testBtn.textContent = "Test Folder";
+          }
+        });
+
+        const signOutBtn = el("button", {
+          type: "button",
+          className: "btn btn-danger btn-sm hidden",
+          textContent: "Sign Out",
+        });
+        signOutBtn.addEventListener("click", async () => {
+          try {
+            await api("/api/gdrive/logout", {
+              method: "POST",
+              body: {
+                target: tgt.name || "google_drive",
+                token_file: tgt.token_file || "",
+              },
+            });
+            toast("Signed out from Google Drive.", "info");
+            refreshGdriveStatus();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        });
+
+        extraFields.push(
+          el("label", { className: "field field-full" }, [
+            el("span", { textContent: "Google Drive Folder ID or URL" }),
+            folderInput,
+            el("small", {
+              className: "field-hint",
+              textContent: "Open your backup folder in drive.google.com and copy the full URL or the ID after /folders/.",
+            }),
+          ]),
+          el("label", { className: "field field-full" }, [
+            el("span", { textContent: "Authentication Method" }),
+            authSelect,
+          ])
+        );
+
+        if (authMode === "oauth") {
+          extraFields.push(
+            makeBrowseFileField(
+              "OAuth Client Secrets JSON (client_secret.json)",
+              tgt,
+              "client_secrets_file",
+              "./credentials/client_secret.json",
+              "Select Google OAuth client_secret.json",
+              refreshGdriveStatus
+            ),
+            makeTargetTextField(
+              "Saved Token File Path (Optional — auto-created on sign-in)",
+              tgt,
+              "token_file",
+              `./credentials/gdrive_token_${(tgt.name || "google_drive").toLowerCase().replace(/[^a-z0-9._-]+/g, "_")}.json`,
+              true
+            )
+          );
+        } else {
+          extraFields.push(
+            makeBrowseFileField(
+              "Service Account JSON Key",
+              tgt,
+              "service_account_file",
+              "./credentials/service-account.json",
+              "Select Google Service Account JSON",
+              refreshGdriveStatus
+            )
+          );
+        }
+
+        const actionButtons = [];
+        if (authMode === "oauth") actionButtons.push(signInBtn);
+        actionButtons.push(testBtn);
+        if (authMode === "oauth") actionButtons.push(signOutBtn);
+
+        const helpDetails = el("details", { className: "gdrive-help" }, [
+          el("summary", { textContent: "How to get Google OAuth client_secret.json (one-time setup)" }),
+          el("ol", {}, [
+            el("li", { textContent: "Go to console.cloud.google.com, create/select a project, and enable the Google Drive API." }),
+            el("li", { textContent: "Configure the OAuth consent screen (External -> add your Gmail as a Test user)." }),
+            el("li", { textContent: "Under Credentials -> Create Credentials -> OAuth client ID -> choose Desktop app -> Download JSON." }),
+            el("li", { textContent: "Click Browse... above to select that downloaded JSON file, then click Sign in with Google and Save Configuration." }),
+          ]),
+        ]);
+
+        extraFields.push(
+          el("div", { className: "gdrive-panel" }, [
+            el("div", { className: "gdrive-status-row" }, [statusBadge, statusText]),
+            el("div", { className: "inline-controls" }, actionButtons),
+            helpDetails,
+          ])
+        );
+
+        setTimeout(refreshGdriveStatus, 0);
+      } else if (typeSelect.value === "github") {
+        const repoInput = el("input", {
+          type: "text",
+          className: "input",
+          placeholder: "owner/repo or https://github.com/owner/repo",
+          value: tgt.repo || "",
+        });
+        repoInput.addEventListener("input", () => {
+          tgt.repo = repoInput.value;
+        });
+
+        const branchInput = el("input", {
+          type: "text",
+          className: "input",
+          placeholder: "main",
+          value: tgt.branch || "main",
+        });
+        branchInput.addEventListener("input", () => {
+          tgt.branch = branchInput.value;
+        });
+
+        const prefixInput = el("input", {
+          type: "text",
+          className: "input",
+          placeholder: "Optional subfolder inside repo (e.g. backups/pc)",
+          value: tgt.prefix || "",
+        });
+        prefixInput.addEventListener("input", () => {
+          tgt.prefix = prefixInput.value;
+        });
+
+        const tokenInput = el("input", {
+          type: "password",
+          className: "input",
+          placeholder: "Paste GitHub Personal Access Token (ghp_... or github_pat_...)",
+          autocomplete: "off",
+        });
+
+        const statusBadge = el("span", { className: "badge badge-neutral", textContent: "Checking" });
+        const statusText = el("span", { className: "gdrive-status-text", textContent: "Checking GitHub status..." });
+
+        const refreshGithubStatus = async () => {
+          const params = new URLSearchParams({
+            target: tgt.name || "github",
+            repo: repoInput.value.trim() || tgt.repo || "",
+            branch: branchInput.value.trim() || tgt.branch || "main",
+            token_env: tgt.token_env || "",
+            token_file: tgt.token_file || "",
+          });
+          try {
+            const st = await api(`/api/github/status?${params.toString()}`);
+            if (st.token_present) {
+              statusBadge.className = "badge badge-ok";
+              statusBadge.textContent = "Token Saved";
+            } else {
+              statusBadge.className = "badge badge-warn";
+              statusBadge.textContent = "Token Needed";
+            }
+            statusText.textContent = st.message || "";
+            if (st.token_file && !tgt.token_file && !tgt.token_env) {
+              tgt.token_file = st.token_file;
+            }
+            removeTokBtn.classList.toggle("hidden", !st.token_file_exists);
+          } catch (err) {
+            statusBadge.className = "badge badge-error";
+            statusBadge.textContent = "Error";
+            statusText.textContent = err.message;
+          }
+        };
+
+        const saveTokBtn = el("button", {
+          type: "button",
+          className: "btn btn-primary btn-sm",
+          textContent: "Save Token",
+        });
+        saveTokBtn.addEventListener("click", async () => {
+          const rawToken = tokenInput.value.trim();
+          if (!rawToken) {
+            toast("Paste your GitHub Personal Access Token first.", "error");
+            return;
+          }
+          saveTokBtn.disabled = true;
+          try {
+            const res = await api("/api/github/token", {
+              method: "POST",
+              body: {
+                target: tgt.name || "github",
+                token: rawToken,
+                token_file: tgt.token_file || "",
+              },
+            });
+            tgt.token_file = res.token_file;
+            tokenInput.value = "";
+            toast(res.message, "ok");
+            await refreshGithubStatus();
+          } catch (err) {
+            toast(err.message, "error");
+          } finally {
+            saveTokBtn.disabled = false;
+          }
+        });
+
+        const testBtn = el("button", {
+          type: "button",
+          className: "btn btn-secondary btn-sm",
+          textContent: "Test Repo",
+        });
+        testBtn.addEventListener("click", async () => {
+          testBtn.disabled = true;
+          testBtn.textContent = "Testing...";
+          try {
+            const res = await api("/api/github/test", {
+              method: "POST",
+              body: {
+                target: tgt.name || "github",
+                repo: repoInput.value.trim() || tgt.repo || "",
+                branch: branchInput.value.trim() || tgt.branch || "main",
+                token: tokenInput.value.trim(),
+                token_env: tgt.token_env || "",
+                token_file: tgt.token_file || "",
+              },
+            });
+            if (res.default_branch && !branchInput.value.trim()) {
+              branchInput.value = res.default_branch;
+              tgt.branch = res.default_branch;
+            }
+            statusBadge.className = "badge badge-ok";
+            statusBadge.textContent = "Connected";
+            statusText.textContent = res.message;
+            toast(res.message, "ok");
+          } catch (err) {
+            statusBadge.className = "badge badge-error";
+            statusBadge.textContent = "Test Failed";
+            statusText.textContent = err.message;
+            toast(err.message, "error");
+          } finally {
+            testBtn.disabled = false;
+            testBtn.textContent = "Test Repo";
+          }
+        });
+
+        const removeTokBtn = el("button", {
+          type: "button",
+          className: "btn btn-danger btn-sm hidden",
+          textContent: "Remove Token",
+        });
+        removeTokBtn.addEventListener("click", async () => {
+          try {
+            await api("/api/github/logout", {
+              method: "POST",
+              body: {
+                target: tgt.name || "github",
+                token_file: tgt.token_file || "",
+              },
+            });
+            toast("GitHub token removed.", "info");
+            refreshGithubStatus();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        });
+
+        const helpDetails = el("details", { className: "gdrive-help" }, [
+          el("summary", { textContent: "How to get a GitHub Personal Access Token (no Git install needed)" }),
+          el("ol", {}, [
+            el("li", { textContent: "Create a PRIVATE repository at github.com/new (initialize with a README so branch 'main' exists)." }),
+            el("li", { textContent: "Open github.com/settings/personal-access-tokens/new and create a fine-grained token." }),
+            el("li", { textContent: "Under Repository access, select that private repo; under Permissions -> Repository permissions -> Contents, choose Read and write." }),
+            el("li", { textContent: "Copy the token, paste it above, click Save Token -> Test Repo -> Save Configuration. (Note: GitHub API supports files up to 95 MB each.)" }),
+          ]),
+        ]);
+
+        extraFields.push(
+          el("label", { className: "field field-full" }, [
+            el("span", { textContent: "GitHub Repository (owner/repo or URL)" }),
+            repoInput,
+            el("small", {
+              className: "field-hint",
+              textContent: "Always use a Private repository for backups. Works without installing Git.",
+            }),
+          ]),
+          el("label", { className: "field" }, [el("span", { textContent: "Branch" }), branchInput]),
+          el("label", { className: "field" }, [el("span", { textContent: "Folder Prefix (Optional)" }), prefixInput]),
+          el("label", { className: "field field-full" }, [
+            el("span", { textContent: "GitHub Personal Access Token (stored separately in ./credentials/, never in config.toml)" }),
+            el("div", { className: "input-with-btn" }, [tokenInput, saveTokBtn]),
+          ]),
+          el("div", { className: "gdrive-panel" }, [
+            el("div", { className: "gdrive-status-row" }, [statusBadge, statusText]),
+            el("div", { className: "inline-controls" }, [testBtn, removeTokBtn]),
+            helpDetails,
+          ])
+        );
+
+        setTimeout(refreshGithubStatus, 0);
+      }
+
+      list.appendChild(
+        el("div", { className: "config-item-card" }, [
+          el("div", { className: "config-item-top" }, [
+            el("strong", { textContent: `Destination #${idx + 1}` }),
+            el("div", { className: "inline-controls" }, [
+              el("label", { className: "checkbox-label" }, [enabledCheck, "Enabled"]),
+              removeBtn,
+            ]),
+          ]),
+          el("div", { className: "form-grid" }, [
+            el("label", { className: "field" }, [el("span", { textContent: "Destination Name" }), nameInput]),
+            el("label", { className: "field" }, [el("span", { textContent: "Storage Type" }), typeSelect]),
+            ...extraFields,
+          ]),
+        ])
+      );
+    });
+  }
+
+  function renderVisualConfig() {
+    if (!state.configModel) return;
+    const drives = state.configModel.drives || [];
+    $("cfg-drives-hint").textContent = drives.length
+      ? `Choose a local folder, external drive, or cloud destination. Detected drives: ${drives.join(", ")}`
+      : "Choose a local folder, external drive, or cloud destination.";
+    $("cfg-exclude").value = (state.configModel.exclude || []).join("\n");
+    const backupCfg = state.configModel.backup || {};
+    $("cfg-compression").checked = Boolean(backupCfg.compression);
+    $("cfg-compression-level").value = String(backupCfg.compression_level || 6);
+    $("cfg-log-file").value = (state.configModel.logging && state.configModel.logging.file) || "./logs/backup.log";
+    $("cfg-log-level").value = (state.configModel.logging && state.configModel.logging.level) || "INFO";
+    renderVisualConfigSources();
+    renderVisualConfigTargets();
+  }
+
+  async function loadConfig() {
+    $("config-save-error").classList.add("hidden");
+    try {
+      const [rawData, structured] = await Promise.all([
+        api("/api/config"),
+        api("/api/config/structured"),
+      ]);
+      state.configExample = rawData.example || "";
+      $("config-editor").value = rawData.content || "";
+      state.configModel = structured;
+      renderVisualConfig();
+
+      $("config-editor-meta").textContent = rawData.exists
+        ? `Editing ${rawData.path}`
+        : `Creating new config at ${rawData.path} — pick your folders below and click Save Configuration.`;
+
+      if (structured.error) {
+        const errBox = $("config-save-error");
+        errBox.textContent = structured.error;
+        errBox.classList.remove("hidden");
+        setConfigMode("raw");
+      }
+    } catch (err) {
+      toast(`Failed to load config: ${err.message}`, "error");
+    }
+  }
+
+  async function saveConfig() {
+    const errBox = $("config-save-error");
+    errBox.classList.add("hidden");
+    try {
+      if (state.configMode === "visual") {
+        const excludeLines = $("cfg-exclude")
+          .value.replace(/,/g, "\n")
+          .split("\n")
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const existingSchedule =
+          (state.configModel && state.configModel.schedule) ||
+          (state.overview && state.overview.schedule) ||
+          {};
+        const existingLogging = (state.configModel && state.configModel.logging) || {};
+        const payload = {
+          exclude: excludeLines,
+          sources: (state.configModel && state.configModel.sources) || [],
+          targets: (state.configModel && state.configModel.targets) || [],
+          backup: {
+            compression: $("cfg-compression").checked,
+            compression_level: Number($("cfg-compression-level").value || 6),
+          },
+          logging: {
+            level: $("cfg-log-level").value,
+            file: $("cfg-log-file").value.trim(),
+            max_bytes: existingLogging.max_bytes || 5 * 1024 * 1024,
+            backup_count: existingLogging.backup_count || 5,
+          },
+          schedule: existingSchedule,
+        };
+        await api("/api/config/structured", { method: "POST", body: payload });
+      } else {
+        await api("/api/config", {
+          method: "PUT",
+          body: { content: $("config-editor").value },
+        });
+      }
+      toast("Configuration validated and saved!", "ok");
+      await loadOverview();
+      await loadConfig();
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
+      toast("Configuration validation failed.", "error");
+    }
+  }
+
+  async function loadLogs() {
+    try {
+      const lines = $("logs-lines").value;
+      const data = await api(`/api/logs?lines=${encodeURIComponent(lines)}`);
+      $("logs-meta").textContent = data.path
+        ? `File: ${data.path}`
+        : "No log file configured in [logging].";
+      const out = $("logs-console");
+      out.textContent = data.lines && data.lines.length > 0 ? data.lines.join("\n") : "No log entries yet.";
+      out.scrollTop = out.scrollHeight;
+    } catch (err) {
+      $("logs-console").textContent = `ERROR: ${err.message}`;
+    }
+  }
+
+  function bindEvents() {
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+    $("btn-refresh").addEventListener("click", () => {
+      loadOverview();
+      if (state.activeTab === "snapshots") loadSnapshots();
+      if (state.activeTab === "schedule") loadSchedule();
+      if (state.activeTab === "logs") loadLogs();
+    });
+    $("theme-select").addEventListener("change", (e) => {
+      if (e.target.value === "custom" && !readCustomThemeFromStorage()) {
+        openThemeModal();
+        return;
+      }
+      applyTheme(e.target.value);
+      toast(`Theme switched to ${e.target.options[e.target.selectedIndex].text}.`, "info");
+    });
+    $("btn-customize-theme").addEventListener("click", openThemeModal);
+    $("btn-close-theme-modal").addEventListener("click", () => closeThemeModal(true));
+    $("btn-cancel-theme").addEventListener("click", () => closeThemeModal(true));
+    $("theme-modal").addEventListener("click", (e) => {
+      if (e.target === $("theme-modal")) closeThemeModal(true);
+    });
+    ["ct-bg", "ct-surface", "ct-sidebar", "ct-text", "ct-primary", "ct-accent", "ct-border", "ct-font-size", "ct-radius"].forEach((id) => {
+      $(id).addEventListener("input", () => {
+        document.documentElement.setAttribute("data-theme", "custom");
+        applyCustomThemeObject(readCustomThemeFromForm());
+      });
+    });
+    $("btn-reset-theme").addEventListener("click", () => {
+      try {
+        localStorage.removeItem("backup_ui_custom_theme");
+      } catch (err) {
+        // Ignore
+      }
+      clearInlineThemeVars();
+      applyTheme("slate");
+      closeThemeModal(false);
+      toast("Reset to default Dark Slate theme.", "info");
+    });
+    $("theme-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const obj = readCustomThemeFromForm();
+      try {
+        localStorage.setItem("backup_ui_custom_theme", JSON.stringify(obj));
+      } catch (err) {
+        toast("Could not save theme in browser storage.", "error");
+        return;
+      }
+      document.documentElement.setAttribute("data-theme", "custom");
+      applyCustomThemeObject(obj);
+      $("theme-select").value = "custom";
+      try {
+        localStorage.setItem("backup_ui_theme", "custom");
+      } catch (err) {
+        // Ignore
+      }
+      closeThemeModal(false);
+      toast("Custom theme saved!", "ok");
+    });
+    $("btn-open-restore").addEventListener("click", () => openRestoreModal(null, "latest"));
+    $("restore-target").addEventListener("change", (e) => loadRestoreSnapshots(e.target.value, "latest"));
+    $("btn-run-backup").addEventListener("click", () => startBackup(false));
+    $("btn-dry-run").addEventListener("click", () => startBackup(true));
+    $("btn-reload-snapshots").addEventListener("click", loadSnapshots);
+    $("snapshot-target-filter").addEventListener("change", loadSnapshots);
+
+    $("sched-frequency").addEventListener("change", updateScheduleFields);
+    $("btn-sched-preview").addEventListener("click", () => submitSchedule("install", true));
+    $("btn-sched-run").addEventListener("click", () => submitSchedule("run", false));
+    $("btn-sched-remove").addEventListener("click", () => {
+      if (window.confirm("Remove this Windows Scheduled Task?")) {
+        submitSchedule("remove", false);
+      }
+    });
+    $("schedule-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      submitSchedule("install", false);
+    });
+
+    $("btn-banner-setup").addEventListener("click", () => {
+      setConfigMode("visual");
+      switchTab("config");
+    });
+    $("btn-mode-visual").addEventListener("click", () => setConfigMode("visual"));
+    $("btn-mode-raw").addEventListener("click", () => setConfigMode("raw"));
+    $("btn-add-source").addEventListener("click", () => {
+      if (!state.configModel) return;
+      state.configModel.sources.push({ name: "", path: "", exclude: [] });
+      renderVisualConfigSources();
+    });
+    $("btn-add-target").addEventListener("click", () => {
+      if (!state.configModel) return;
+      const nextNum = state.configModel.targets.length + 1;
+      state.configModel.targets.push({
+        name: `backup_${nextNum}`,
+        type: "local",
+        enabled: true,
+        path: "",
+      });
+      renderVisualConfigTargets();
+    });
+    $("btn-load-example").addEventListener("click", () => {
+      if (!state.configExample) {
+        toast("Example template not found.", "error");
+        return;
+      }
+      $("config-editor").value = state.configExample;
+      toast("Loaded example template (click Validate & Save TOML to apply).", "info");
+    });
+    $("btn-save-config").addEventListener("click", saveConfig);
+    $("btn-browse-restore").addEventListener("click", () =>
+      browseForInput($("restore-dest"), $("btn-browse-restore"), "Select Restore Destination Folder")
+    );
+
+    $("btn-reload-logs").addEventListener("click", loadLogs);
+    $("logs-lines").addEventListener("change", loadLogs);
+
+    $("btn-close-modal").addEventListener("click", closeRestoreModal);
+    $("btn-cancel-restore").addEventListener("click", closeRestoreModal);
+    $("restore-modal").addEventListener("click", (e) => {
+      if (e.target === $("restore-modal")) closeRestoreModal();
+    });
+    $("restore-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/restore", {
+          method: "POST",
+          body: {
+            target: $("restore-target").value,
+            snapshot: $("restore-snapshot").value,
+            dest: $("restore-dest").value.trim(),
+            path: $("restore-path").value.trim(),
+            overwrite: $("restore-overwrite").checked,
+          },
+        });
+        closeRestoreModal();
+        switchTab("overview");
+        toast("Restore started.", "info");
+        pollJob();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  initTheme();
+  bindEvents();
+  loadOverview();
+})();
