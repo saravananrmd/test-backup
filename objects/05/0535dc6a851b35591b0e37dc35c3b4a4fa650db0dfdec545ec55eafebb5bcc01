@@ -1,0 +1,160 @@
+"""Data models for snapshots, files, and backup operation results."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+MANIFEST_VERSION = 1
+
+
+@dataclass(frozen=True)
+class FileRecord:
+    """Metadata for a single file stored in a snapshot."""
+
+    path: str  # POSIX path relative to snapshot root: "<source_name>/<rel_path>"
+    size: int
+    mtime_ns: int
+    sha256: str
+    compressed: bool = False
+    stored_size: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "path": self.path,
+            "size": self.size,
+            "mtime_ns": self.mtime_ns,
+            "sha256": self.sha256,
+        }
+        if self.compressed:
+            data["compressed"] = True
+        if self.stored_size is not None:
+            data["stored_size"] = self.stored_size
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FileRecord:
+        stored_raw = data.get("stored_size")
+        return cls(
+            path=str(data["path"]),
+            size=int(data["size"]),
+            mtime_ns=int(data["mtime_ns"]),
+            sha256=str(data["sha256"]),
+            compressed=bool(data.get("compressed", False)),
+            stored_size=int(stored_raw) if stored_raw is not None else None,
+        )
+
+
+@dataclass
+class SnapshotManifest:
+    """Complete manifest describing all files present at a point in time."""
+
+    snapshot_id: str
+    created_at: str
+    parent_snapshot_id: str | None
+    sources: dict[str, str]
+    files: dict[str, FileRecord] = field(default_factory=dict)
+    version: int = MANIFEST_VERSION
+
+    @property
+    def total_files(self) -> int:
+        return len(self.files)
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(record.size for record in self.files.values())
+
+    @property
+    def total_stored_bytes(self) -> int:
+        return sum(
+            record.stored_size if record.stored_size is not None else record.size
+            for record in self.files.values()
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "snapshot_id": self.snapshot_id,
+            "created_at": self.created_at,
+            "parent_snapshot_id": self.parent_snapshot_id,
+            "sources": dict(sorted(self.sources.items())),
+            "total_files": self.total_files,
+            "total_bytes": self.total_bytes,
+            "files": [self.files[key].to_dict() for key in sorted(self.files)],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SnapshotManifest:
+        files: dict[str, FileRecord] = {}
+        for item in data.get("files", []):
+            record = FileRecord.from_dict(item)
+            files[record.path] = record
+        return cls(
+            version=int(data.get("version", MANIFEST_VERSION)),
+            snapshot_id=str(data["snapshot_id"]),
+            created_at=str(data["created_at"]),
+            parent_snapshot_id=data.get("parent_snapshot_id"),
+            sources={str(k): str(v) for k, v in data.get("sources", {}).items()},
+            files=files,
+        )
+
+
+@dataclass
+class BackupResult:
+    """Summary of an incremental backup run against one target."""
+
+    target_name: str
+    target_type: str
+    snapshot_id: str | None = None
+    dry_run: bool = False
+    new_files: int = 0
+    modified_files: int = 0
+    unchanged_files: int = 0
+    deleted_files: int = 0
+    uploaded_objects: int = 0
+    deduplicated_objects: int = 0
+    uploaded_bytes: int = 0
+    saved_bytes: int = 0
+    compressed_objects: int = 0
+    total_files: int = 0
+    total_bytes: int = 0
+    duration_seconds: float = 0.0
+    errors: list[str] = field(default_factory=list)
+    fatal_error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.fatal_error is None and not self.errors
+
+
+@dataclass
+class RestoreResult:
+    """Summary of a restore run from one target."""
+
+    target_name: str
+    snapshot_id: str
+    destination: str
+    restored_files: int = 0
+    skipped_files: int = 0
+    restored_bytes: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+
+@dataclass
+class VerifyResult:
+    """Summary of an integrity verification run against one target."""
+
+    target_name: str
+    snapshot_id: str
+    checked_objects: int = 0
+    missing_objects: list[str] = field(default_factory=list)
+    corrupted_objects: list[str] = field(default_factory=list)
+    deep_check: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return not self.missing_objects and not self.corrupted_objects
